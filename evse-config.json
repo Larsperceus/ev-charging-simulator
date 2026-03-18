@@ -1,0 +1,14 @@
+{
+  "envs": {
+    "test": {
+      "name": "Test"
+    },
+    "staging": {
+      "name": "Staging"
+    }
+  },
+  "includes": [
+    "evse-config/test-example.json",
+    "evse-config/test-samplevendor.json"
+  ]
+}

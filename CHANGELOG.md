@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Removed all hardcoded company-specific data
-- Updated default CSMS URL from `ws://localhost:9000/ocpp1.6` to `ws://localhost:9000/ocpp1.6`
+- Updated default CSMS URL to `ws://localhost:9000/ocpp1.6`
 - Updated default charger vendor from `Alfen` to `GenericVendor`
 - Updated default charger model from `NG910-60023` to `GenericModel`
 - Cleaned README to remove company references

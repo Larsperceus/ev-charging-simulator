@@ -55,7 +55,7 @@ async function promptChargerId(): Promise<string> {
   const rl = createInterface({ input, output });
   try {
     while (true) {
-      const value = (await rl.question('Enter an ID for the charger:')).trim();
+      const value = (await rl.question('Enter an ID for the charger: ')).trim();
       if (value.length > 0) return value;
       output.write('A non-empty ID is required.\n');
     }

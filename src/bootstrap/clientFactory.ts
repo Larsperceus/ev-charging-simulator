@@ -26,7 +26,7 @@ export function buildClientsFromConfig(params: {
 
     const client = new OcppClient(evseId, evseBootOpts, entryCsmsUrl, entryConnectors, entryBrandProfile);
     if (entry.power) {
-      client.setPower(entry.power.amps, entry.power.volts, entry.power.phases);
+      client.configurePower(entry.power);
     }
 
     return {

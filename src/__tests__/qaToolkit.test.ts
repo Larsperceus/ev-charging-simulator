@@ -451,10 +451,10 @@ describe('incidents', () => {
     const incident = t.charger.simulate.overheating({ reduceToAmps: 6, recoverAfterMs: 100 });
 
     await vi.waitFor(() => expect(t.lastStatus()).toMatchObject({ status: 'Charging', errorCode: 'HighTemperature' }));
-    expect(t.charger.getPower().amps).toBe(6);
+    expect(t.charger.getPower(1).amps).toBe(6);
     await incident;
 
-    expect(t.charger.getPower().amps).toBe(16);
+    expect(t.charger.getPower(1).amps).toBe(16);
     expect(t.lastStatus()).toMatchObject({ status: 'Charging', errorCode: 'NoError' });
     expect(t.state().transactionId).toBe(100);
   });
@@ -555,6 +555,12 @@ describe('POST /control/simulate', () => {
     await car('plug-in').expect(422, { ok: false, reason: 'ev_already_connected' });
     const meters = await request(app).get('/meters').query({ evseId: 'EVSE-QA' }).expect(200);
     expect(meters.body.meters[0]).toMatchObject({ state: 'Preparing', soc: 50, currentPower: 0 });
+    await car('power', { shared: true, amps: 20 }).expect(200);
+    const limited = await car('power', { connectorId: 1, amps: 10 }).expect(200);
+    expect(limited.body.power).toMatchObject({ amps: 10, watts: 2300 });
+    await car('power', { connectorId: 1, volts: 400 }).expect(400);
+    await car('power', { connectorId: 1, amps: 0 }).expect(400);
+    await car('power', { connectorId: 9, amps: 10 }).expect(422);
     await car('unplug', { connectorId: 9 }).expect(422);
     await car('unplug').expect(200);
 

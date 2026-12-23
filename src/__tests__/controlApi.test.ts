@@ -15,6 +15,7 @@ function createMockClient() {
     getTransactionId: () => 123,
     getState: () => 'Available',
     setPower: () => undefined,
+    configurePower: () => undefined,
     localStart: async () => ({ ok: true, transactionId: 42 }),
     stopConnector: async () => ({ ok: true }),
     setConnectorStatus: async () => undefined,

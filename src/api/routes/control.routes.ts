@@ -1,6 +1,6 @@
 import type express from 'express';
 import type { EvOptions } from '../../ev.js';
-import { ChargePointErrorCode, type ConnectorState } from '../../ocppClient.js';
+import { ChargePointErrorCode, type ConnectorState, type PowerOptions } from '../../ocppClient.js';
 import { SimulationError, type ChargerSimulator, type FaultCode } from '../../simulation.js';
 import { sendError } from '../http/errorResponses.js';
 
@@ -30,10 +30,10 @@ export function registerControlRoutes<TEntry extends {
     localStart(connectorId: number, idTag: string): Promise<{ ok: boolean; reason?: string; transactionId?: number | null }>;
     stopConnector(connectorId: number): Promise<{ ok: boolean; reason?: string }>;
     setConnectorStatus(connectorId: number, state: ConnectorState): Promise<void>;
-    setPower(amps?: number, volts?: number, phases?: 1 | 3): void;
+    configurePower(power: PowerOptions): void;
     plugIn(ev: EvOptions, connectorId?: number): Promise<void>;
     unplug(connectorId?: number): Promise<void>;
-    getPower(): { amps: number; volts: number; watts: number };
+    getPower(connectorId?: number): { amps: number; volts: number; watts: number };
     disconnectWs(): Promise<void>;
     reconnectWs(): Promise<void>;
     localReset(type: 'Soft' | 'Hard'): Promise<void>;
@@ -109,7 +109,7 @@ export function registerControlRoutes<TEntry extends {
   });
 
   app.post('/control/power', (req, res) => {
-    const { amps, volts, phases } = req.body ?? {};
+    const { amps, volts, phases, shared, connectorId } = req.body ?? {};
     if (phases != null && phases !== 1 && phases !== 3) {
       sendError(res, 400, 'bad_request', 'phases must be 1 or 3');
       return;
@@ -118,14 +118,31 @@ export function registerControlRoutes<TEntry extends {
     if (parsedAmps === null) return;
     const parsedVolts = parseOptionalFiniteNumber(volts, 'volts', res, { min: 0 });
     if (parsedVolts === null) return;
+    if (shared !== undefined && typeof shared !== 'boolean') {
+      sendError(res, 400, 'bad_request', 'shared must be a boolean');
+      return;
+    }
+    const connector = parseOptionalInteger(connectorId, 'connectorId', res, { min: 1 });
+    if (connector === null) return;
+    if (connector !== undefined && (parsedVolts !== undefined || shared !== undefined)) {
+      sendError(res, 400, 'bad_request', 'volts and shared apply to the whole station, not to a connector');
+      return;
+    }
     const entry = requireClientEntry(req, res);
     if (!entry) return;
-    entry.client.setPower(
-      parsedAmps,
-      parsedVolts,
-      phases ?? undefined,
-    );
-    res.status(200).json({ ok: true, power: entry.client.getPower() });
+
+    const limits = { amps: parsedAmps, phases: phases ?? undefined };
+    try {
+      entry.client.configurePower(connector === undefined
+        ? { ...limits, volts: parsedVolts, shared }
+        : { connectors: { [connector]: limits } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof RangeError) sendError(res, 400, 'bad_request', message);
+      else res.status(422).json({ ok: false, reason: message });
+      return;
+    }
+    res.status(200).json({ ok: true, power: entry.client.getPower(connector) });
   });
 
   app.post('/control/disconnect', async (_req, res) => {

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three-phase charging (`power.phases`), values per phase, and `simulate.phaseLoss()`.
 - Measurands `Power.Offered`, `Current.Offered` and `Temperature`; `simulate.overheating({ rampMs })` lets the temperature climb first.
 - `StatusNotification` includes a `timestamp`.
+- Power per connector: `power.connectors`, `setConnectorPower()` and `getPower(connectorId)`, and `power.shared` to divide the power of the station over the charging connectors.
 - Offline transactions: starts, stops and meter values are queued and delivered in order after a reconnect. Known idTags can start offline (`LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId`), `StopTransaction` is retried (`TransactionMessageAttempts`), and `getQueuedMessages()` shows what is waiting.
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
 

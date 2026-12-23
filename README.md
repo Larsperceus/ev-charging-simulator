@@ -45,7 +45,7 @@ type ChargerProperties = {
   evseId: string;           // required, unique identifier sent in BootNotification
   csmsUrl?: string;         // OCPP WebSocket endpoint (falls back to options.csmsUrl, then CSMS_URL env, then ws://localhost:9000/ocpp1.6)
   connectors?: number;      // number of connectors (default: 1)
-  power?: { amps: number; volts: number; phases?: 1 | 3 }; // per phase (default: 16 A, 230 V, 1 phase)
+  power?: PowerOptions;                 // default: 16 A, 230 V, 1 phase
   boot?: Partial<BootOptions>;
   brand?: string;           // brand profile name for vendor-specific behaviour
   meter?: MeterOptions;     // see "Predictable metering"
@@ -161,13 +161,17 @@ type LocalStopResult =
   | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' };
 ```
 
-#### `getPower(): { amps: number; volts: number; phases: 1 | 3; watts: number }`
+#### `getPower(connectorId?: number): { amps: number; volts: number; phases: 1 | 3; watts: number }`
 
-Returns the power the charger offers. Watts is derived (`amps * volts * phases`).
+Returns the power of the station or, with a `connectorId`, what that connector may use right now. Watts is derived (`amps * volts * phases`).
 
 #### `setPower(amps?: number, volts?: number, phases?: 1 | 3): void`
 
-Updates the power model used for meter value calculations. Pass only the fields you want to change.
+Updates the power of the station. Pass only the fields you want to change.
+
+#### `setConnectorPower(connectorId: number, power: { amps?: number; phases?: 1 | 3 }): void`
+
+Limits one connector. An empty object removes the limits. See [Power per connector](#power-per-connector).
 
 #### `snapshot(): ChargerSnapshot`
 
@@ -312,6 +316,26 @@ curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: applic
 
 Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
 
+### Power per connector
+
+By default every connector can use the full power of the station. Set limits per connector, or let the connectors share the power:
+
+```typescript
+const charger = new Charger({
+  evseId: 'EV-001',
+  connectors: 2,
+  power: {
+    amps: 32, volts: 230, phases: 3,      // per phase
+    shared: true,                         // 32 A in total, instead of 32 A each
+    connectors: { 2: { amps: 16 } },      // connector 2 never gets more than 16 A
+  },
+});
+```
+
+When shared, the charging connectors each get an equal part. What a car does not need, for example because it is nearly full, goes to the others. `charger.getPower(1)` shows what connector 1 may use at that moment, which is also what `Current.Offered` and `Power.Offered` report. The simulator does not apply the 6 A minimum of real cars.
+
+`phaseLoss()` and `overheating({ reduceToAmps })` apply to one connector, or to the whole station with `connectorId: 0`. Via the standalone server: `POST /control/power` with `shared`, or with a `connectorId` to limit that connector.
+
 ### Working offline
 
 During a network loss charging continues. `StartTransaction`, `StopTransaction` and `MeterValues` are kept and sent in order, with their original timestamps, as soon as the CSMS accepts the charger again.
@@ -395,7 +419,7 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 
 On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
 
-`setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
+`fastForward()` applies to all running transactions, unless you pass a `connectorId`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 
 ---
 

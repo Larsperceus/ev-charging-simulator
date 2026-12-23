@@ -1,14 +1,14 @@
 import { readFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { logger } from './utils/logger.js';
-import type { BootOptions } from './ocppClient.js';
+import type { BootOptions, PowerOptions } from './ocppClient.js';
 
 export type EvseConfigEntry = {
   evseId: string;
   connectors?: number;
   csmsUrl?: string;
   brand?: string;
-  power?: { amps?: number; volts?: number; phases?: 1 | 3 };
+  power?: PowerOptions;
   boot?: Partial<BootOptions>;
   location?: { id?: string; name?: string };
   locationId?: string;

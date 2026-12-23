@@ -94,6 +94,22 @@ interface PowerModel {
   phases: 1 | 3; // default 1
 }
 
+/** What a single connector can deliver, on top of the limits of the station. */
+export type ConnectorPower = { amps?: number; phases?: 1 | 3 };
+
+export type PowerOptions = {
+  /** Per phase. Default 16. */
+  amps?: number;
+  /** Between phase and neutral. Default 230. */
+  volts?: number;
+  /** Default 1. */
+  phases?: 1 | 3;
+  /** Divide `amps` over the charging connectors instead of giving it to each of them. Default false. */
+  shared?: boolean;
+  /** Limits by connector id. */
+  connectors?: Record<number, ConnectorPower>;
+};
+
 /** States that survive a restart; all others follow from whether a car is plugged in. */
 const LASTING_STATES = [ConnectorState.Unavailable, ConnectorState.Faulted, ConnectorState.Reserved];
 
@@ -220,7 +236,12 @@ export class OcppClient {
   private lastMessageAt: number | null = null;
   private rebootDelayMs = 2_000;
   private power: PowerModel = { amps: 16, volts: 230, phases: 1 };
-  private readonly lostPhases = new Set<Phase>();
+  private powerShared = false;
+  private readonly connectorPower = new Map<number, ConnectorPower>();
+  /** Temporary limits in amps by connector id; 0 is the station. */
+  private readonly derating = new Map<number, number>();
+  /** By connector id; 0 is the supply of the whole station. */
+  private readonly lostPhases = new Map<number, Set<Phase>>();
   private readonly configuration = new Map<string, { readonly: boolean; value: string }>();
   private chargerPassword = (process.env.ACE_LOGIN_PASSWORD ?? '').trim();
   private readonly firmwareManager: FirmwareManager;
@@ -336,6 +357,7 @@ export class OcppClient {
       errorCode: c.errorCode,
       transactionId: c.transactionId,
       watts: Math.round(this.activePower(c).watts),
+      amps: Math.round(this.activePower(c).amps * 100) / 100,
       soc: this.getSoC(c.id)
     }));
   }
@@ -344,10 +366,39 @@ export class OcppClient {
     for (const c of this.connectors.values()) if (c.transactionId) return c.transactionId;
     return null;
   }
-  public getPower() {
-    const phases = this.installedPhases().filter(phase => !this.lostPhases.has(phase)).length;
-    return { ...this.power, watts: this.power.amps * this.power.volts * phases };
+  /** What the station can deliver or, given a connectorId, what that connector may use right now. Amps are per phase. */
+  public getPower(connectorId = 0) {
+    const { volts } = this.power;
+    if (connectorId === 0) {
+      const phases = this.installedPhases().filter(phase => !this.isPhaseLost(phase)).length;
+      const amps = this.stationAmps();
+      return { amps, volts, phases: this.power.phases, watts: amps * volts * phases };
+    }
+    const c = this.requireConnector(connectorId);
+    const phases = this.installedPhases(connectorId).filter(phase => !this.isPhaseLost(phase, connectorId)).length;
+    const amps = this.divideAmps(c).get(connectorId) ?? 0;
+    return { amps, volts, phases: this.installedPhases(connectorId).length as 1 | 3, watts: amps * volts * phases };
   }
+
+  public configurePower({ amps, volts, phases, shared, connectors = {} }: PowerOptions): void {
+    this.setPower(amps, volts, phases);
+    if (shared !== undefined) this.powerShared = shared;
+    for (const [id, power] of Object.entries(connectors)) this.setConnectorPower(Number(id), power);
+  }
+
+  /** Replaces the limits of one connector; an empty object removes them. */
+  public setConnectorPower(connectorId: number, power: ConnectorPower): void {
+    this.requireConnector(connectorId);
+    if (power.amps !== undefined && !(power.amps > 0)) throw new RangeError('amps must be greater than 0');
+    this.connectorPower.set(connectorId, { ...power });
+  }
+
+  /** Limits a connector, or the station with 0, until called again without amps. */
+  public setDerating(connectorId: number, amps?: number): void {
+    if (amps === undefined) this.derating.delete(connectorId);
+    else this.derating.set(connectorId, amps);
+  }
+
   /** Amps and volts are per phase, so 16 A at 230 V on 3 phases is 11 kW. */
   public setPower(amps?: number, volts?: number, phases?: 1 | 3) {
     if (phases === 1 || phases === 3) this.power.phases = phases;
@@ -509,14 +560,19 @@ export class OcppClient {
     this.requireConnector(connectorId).temperature = celsius;
   }
 
-  public setPhaseLost(phase: Phase, lost: boolean): void {
-    if (!this.installedPhases().includes(phase)) throw new RangeError(`This charger has no phase ${phase}`);
-    if (lost) this.lostPhases.add(phase);
-    else this.lostPhases.delete(phase);
+  /** Use connector 0 for the supply of the whole station. */
+  public losePhase(phase: Phase, connectorId: number): void {
+    if (!this.installedPhases(connectorId).includes(phase)) throw new RangeError(`There is no phase ${phase} here`);
+    const lost = this.lostPhases.get(connectorId) ?? new Set();
+    this.lostPhases.set(connectorId, lost.add(phase));
   }
 
-  public restorePhases(): void {
-    this.lostPhases.clear();
+  public restorePhases(connectorId: number): void {
+    this.lostPhases.delete(connectorId);
+  }
+
+  private isPhaseLost(phase: Phase, connectorId = 0): boolean {
+    return [0, connectorId].some(id => this.lostPhases.get(id)?.has(phase));
   }
 
   /** Connects a car. Without one, the connector always draws the full power of the charger. */
@@ -556,29 +612,33 @@ export class OcppClient {
   }
 
   /**
-   * Charges for `minutes` without waiting: moves the charger's clock and meter forward and
+   * Charges for `minutes` without waiting: moves the charger's clock and meters forward and
    * sends MeterValues for every interval. The energy is exact, without random variation.
+   * Applies to all transactions, unless a connectorId is given.
    */
   public async fastForward(minutes: number, options: { connectorId?: number; intervalMinutes?: number } = {}): Promise<void> {
-    const { connectorId = 1, intervalMinutes = 15 } = options;
+    const { connectorId, intervalMinutes = 15 } = options;
     if (!(minutes > 0 && Number.isFinite(minutes)) || !(intervalMinutes > 0)) {
       throw new RangeError('minutes and intervalMinutes must be greater than 0');
     }
-    const c = this.requireConnector(connectorId);
-    if (c.transactionId == null) throw new Error('transaction_not_found');
+    const selected = connectorId === undefined ? [...this.connectors.values()] : [this.requireConnector(connectorId)];
+    const running = () => selected.filter(c => c.transactionId != null);
+    if (running().length === 0) throw new Error('transaction_not_found');
 
-    this.stopMeterLoop(c);
+    for (const c of running()) this.stopMeterLoop(c);
     try {
-      for (let left = minutes; left > 0 && c.transactionId != null; left -= intervalMinutes) {
-        const step = Math.min(left, intervalMinutes);
-        const chargedMinutes = this.deliverEnergy(c, step / 60) * 60;
-        this.clockOffsetMs += chargedMinutes * 60_000;
-        await this.suspendIfFull(c); // reported at the moment the car became full
-        this.clockOffsetMs += (step - chargedMinutes) * 60_000;
-        await this.sendPeriodicMeterValues(c);
+      for (let left = minutes; left > 0 && running().length > 0; left -= intervalMinutes) {
+        let hours = Math.min(left, intervalMinutes) / 60;
+        while (hours > 1e-9) {
+          const charged = this.deliverEnergy(running(), hours);
+          this.clockOffsetMs += charged * 3_600_000;
+          hours -= charged;
+          for (const c of running()) await this.suspendIfFull(c); // reported at the moment the car became full
+        }
+        for (const c of running()) await this.sendPeriodicMeterValues(c);
       }
     } finally {
-      if (c.transactionId != null && this.powered && !this.isShuttingDown) this.startMeterLoop(c);
+      if (this.powered && !this.isShuttingDown) for (const c of running()) this.startMeterLoop(c);
     }
   }
 
@@ -588,39 +648,79 @@ export class OcppClient {
     return c;
   }
 
-  private installedPhases(): Phase[] {
-    return PHASES.slice(0, this.power.phases);
+  private installedPhases(connectorId = 0): Phase[] {
+    const phases = Math.min(this.power.phases, this.connectorPower.get(connectorId)?.phases ?? 3);
+    return PHASES.slice(0, phases);
   }
 
-  /** What actually flows: limited by the charger, the car and any lost phase. Amps are per phase. */
-  private activePower(c: Connector): { amps: number; watts: number; phases: Phase[] } {
-    const phases = this.installedPhases().slice(0, c.ev?.phases).filter(phase => !this.lostPhases.has(phase));
-    if (c.state !== ConnectorState.Charging || phases.length === 0) return { amps: 0, watts: 0, phases: [] };
-    const voltsTotal = this.power.volts * phases.length;
-    const watts = Math.min(this.power.amps * voltsTotal, c.ev?.acceptedWatts ?? Infinity);
-    return { amps: watts / voltsTotal, watts, phases };
+  private stationAmps(): number {
+    return Math.min(this.power.amps, this.derating.get(0) ?? Infinity);
   }
 
-  /** Charges for up to `hours` and returns how long energy flowed: less than asked if the car became full. */
-  private deliverEnergy(c: Connector, hours: number, factor = 1): number {
-    const { ev } = c;
-    if (!ev || c.state !== ConnectorState.Charging) {
-      c.meterValueWh += this.activePower(c).watts * factor * hours;
-      return hours;
+  /** The phases a car on this connector can use now. */
+  private usablePhases(c: Connector): Phase[] {
+    return this.installedPhases(c.id).slice(0, c.ev?.phases).filter(phase => !this.isPhaseLost(phase, c.id));
+  }
+
+  /**
+   * Amps per phase for every charging connector: limited by the station, the connector and the car.
+   * When shared, everyone gets an equal part and what a car does not need goes to the others.
+   * `offerTo` is counted as charging and without the limit of its car.
+   */
+  private divideAmps(offerTo?: Connector): Map<number, number> {
+    const takers = [...this.connectors.values()]
+      .filter(c => c === offerTo || c.state === ConnectorState.Charging)
+      .map(c => {
+        const phases = this.usablePhases(c);
+        const connectorLimit = Math.min(
+          this.stationAmps(), this.connectorPower.get(c.id)?.amps ?? Infinity, this.derating.get(c.id) ?? Infinity);
+        const carLimit = c === offerTo ? Infinity : (c.ev?.acceptedWatts ?? Infinity) / (this.power.volts * phases.length);
+        return { id: c.id, phases, limit: Math.min(connectorLimit, carLimit), amps: 0 };
+      })
+      .filter(taker => taker.phases.length > 0);
+
+    if (!this.powerShared) return new Map(takers.map(({ id, limit }) => [id, limit]));
+
+    const free = new Map<Phase, number>(PHASES.map(phase => [phase, this.stationAmps()]));
+    let open = takers.filter(taker => taker.limit > 0);
+    while (open.length > 0) {
+      const users = (phase: Phase) => open.filter(taker => taker.phases.includes(phase)).length;
+      const step = Math.min(
+        ...open.map(taker => taker.limit - taker.amps),
+        ...PHASES.filter(phase => users(phase) > 0).map(phase => free.get(phase)! / users(phase)),
+      );
+      for (const phase of PHASES) free.set(phase, free.get(phase)! - step * users(phase));
+      for (const taker of open) taker.amps += step;
+      open = open.filter(taker =>
+        taker.limit - taker.amps > 1e-9 && taker.phases.every(phase => free.get(phase)! > 1e-9));
     }
+    return new Map(takers.map(({ id, amps }) => [id, amps]));
+  }
 
-    // Small steps, because the accepted power drops while the battery fills up
-    const maxStep = 10 / 3600;
+  /** What actually flows. Amps are per phase. */
+  private activePower(c: Connector): { amps: number; watts: number; phases: Phase[] } {
+    const phases = this.usablePhases(c);
+    const amps = c.state === ConnectorState.Charging ? this.divideAmps().get(c.id) ?? 0 : 0;
+    if (amps === 0) return { amps: 0, watts: 0, phases: [] };
+    return { amps, watts: amps * this.power.volts * phases.length, phases };
+  }
+
+  /** Charges for up to `hours` and returns how long energy flowed: less than asked if a car became full. */
+  private deliverEnergy(connectors: Connector[], hours: number, factor = 1): number {
+    const charging = connectors.filter(c => c.state === ConnectorState.Charging && !c.ev?.isFull);
+    // Small steps, because the accepted power drops while a battery fills up
+    const maxStep = charging.some(c => c.ev) ? 10 / 3600 : hours;
     let left = hours;
-    while (left > 1e-9 && !ev.isFull) {
-      const watts = this.activePower(c).watts * factor;
-      if (watts <= 0) return hours;
-      const step = Math.min(left, maxStep, ev.missingWh / watts);
-      c.meterValueWh += watts * step;
-      ev.add(watts * step);
+    while (left > 1e-9 && !charging.some(c => c.ev?.isFull)) {
+      const flows = charging.map(c => ({ c, watts: this.activePower(c).watts * factor }));
+      const step = Math.min(left, maxStep, ...flows.map(({ c, watts }) => (c.ev && watts > 0 ? c.ev.missingWh / watts : Infinity)));
+      for (const { c, watts } of flows) {
+        c.meterValueWh += watts * step;
+        c.ev?.add(watts * step);
+      }
       left -= step;
     }
-    return hours - left;
+    return left > 1e-9 ? hours - left : hours;
   }
 
   /** The car stops drawing power once it reached its target; the transaction stays open. */
@@ -640,18 +740,19 @@ export class OcppClient {
 
   private meterValuesPayload(c: Connector, transactionId: number | null, context: string): OcppPayload {
     const active = this.activePower(c);
+    const installed = this.installedPhases(c.id);
     const offered = c.state === ConnectorState.SuspendedEVSE
       ? { amps: 0, watts: 0 }
-      : this.getPower();
+      : this.getPower(c.id);
     const soc = this.getSoC(c.id);
     const round = (value: number) => String(Math.round(value * 100) / 100);
     // Per phase on a three-phase charger, a single value otherwise
     const perPhase = (unit: string, valueOf: (phase: Phase) => number, suffix = ''): OcppPayload[] =>
-      this.installedPhases().map(phase => ({
+      installed.map(phase => ({
         value: round(valueOf(phase)),
         location: 'Outlet',
         unit,
-        ...(this.power.phases === 3 ? { phase: `${phase}${suffix}` } : {}),
+        ...(installed.length === 3 ? { phase: `${phase}${suffix}` } : {}),
       }));
     const samples: Record<Measurand, OcppPayload[]> = {
       'Energy.Active.Import.Register': [{ value: (Math.round(c.meterValueWh) / 1000).toFixed(3), location: 'Outlet', unit: 'kWh' }],
@@ -659,7 +760,7 @@ export class OcppClient {
       'Power.Offered': [{ value: round(offered.watts), location: 'Outlet', unit: 'W' }],
       'Current.Import': perPhase('A', phase => (active.phases.includes(phase) ? active.amps : 0)),
       'Current.Offered': [{ value: round(offered.amps), location: 'Outlet', unit: 'A' }],
-      Voltage: perPhase('V', phase => (this.lostPhases.has(phase) ? 0 : this.power.volts), '-N'),
+      Voltage: perPhase('V', phase => (this.isPhaseLost(phase, c.id) ? 0 : this.power.volts), '-N'),
       SoC: soc === undefined ? [] : [{ value: String(Math.round(soc)), location: 'EV', unit: 'Percent' }],
       Temperature: [{ value: round(c.temperature), location: 'Body', unit: 'Celsius' }],
     };
@@ -1762,7 +1863,7 @@ export class OcppClient {
     this.stopMeterLoop(c);
     if (!this.meterAuto) return;
     c.meterTimer = setInterval(async () => {
-      this.deliverEnergy(c, this.meterPeriod / 3_600_000, 1 + (Math.random() * 2 - 1) * this.meterVariation);
+      this.deliverEnergy([c], this.meterPeriod / 3_600_000, 1 + (Math.random() * 2 - 1) * this.meterVariation);
       await this.sendPeriodicMeterValues(c);
       await this.suspendIfFull(c);
     }, this.meterPeriod);

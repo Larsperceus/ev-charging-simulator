@@ -2,7 +2,7 @@ import { loadBrandProfiles, selectBrandProfile, type BrandProfile, type BrandPro
 import { loadEvseConfig, normalizeEvseConfigObject, type EvseConfigEntry } from './evseConfig.js';
 import {
   type BootOptions, OcppClient, type CallOverride, type ConnectorState, type LocalStartResult,
-  type LocalStopResult, type MeterOptions,
+  type ConnectorPower, type LocalStopResult, type MeterOptions,
 } from './ocppClient.js';
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
@@ -85,7 +85,7 @@ export class Charger {
     );
 
     if (properties.power) {
-      this.client.setPower(properties.power.amps, properties.power.volts, properties.power.phases);
+      this.client.configurePower(properties.power);
     }
 
     if (properties.meter) {
@@ -121,13 +121,19 @@ export class Charger {
     return this.client.getState();
   }
 
-  public getPower() {
-    return this.client.getPower();
+  /** The station, or what the given connector may use right now. */
+  public getPower(connectorId?: number) {
+    return this.client.getPower(connectorId);
   }
 
   /** Amps and volts are per phase. */
   public setPower(amps?: number, volts?: number, phases?: 1 | 3): void {
     this.client.setPower(amps, volts, phases);
+  }
+
+  /** Limits one connector; an empty object removes the limits. */
+  public setConnectorPower(connectorId: number, power: ConnectorPower): void {
+    this.client.setConnectorPower(connectorId, power);
   }
 
   public async localStart(connectorId = 1, idTag = 'LOCALTAG'): Promise<LocalStartResult> {
@@ -218,7 +224,7 @@ export class Charger {
     this.client.setClock(date);
   }
 
-  /** Charges for the given time without waiting, sending MeterValues per interval (default 15 minutes). */
+  /** Lets all transactions charge for the given time without waiting, sending MeterValues per interval (default 15 minutes). */
   public fastForward(minutes: number, options: { connectorId?: number; intervalMinutes?: number } = {}): Promise<void> {
     return this.client.fastForward(minutes, options);
   }

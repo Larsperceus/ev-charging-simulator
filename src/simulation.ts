@@ -32,8 +32,6 @@ export class SimulationError extends Error {
 
 /** Real-world incidents, expressed as the OCPP behaviour a charge point shows. */
 export class ChargerSimulator {
-  private ampsBeforeDerating: number | null = null;
-
   constructor(private readonly client: OcppClient) {}
 
   /**
@@ -64,20 +62,19 @@ export class ChargerSimulator {
       return;
     }
 
-    this.ampsBeforeDerating ??= this.client.getPower().amps;
-    this.client.setPower(reduceToAmps);
+    this.client.setDerating(connectorId, reduceToAmps);
     await this.client.setConnectorWarning(connectorId, 'HighTemperature' as ChargePointErrorCode, options);
     await this.recover(connectorId, recoverAfterMs);
   }
 
   /**
-   * One phase of a three-phase supply fails. Charging continues on the remaining phases,
-   * reported as UnderVoltage. A single-phase car on the lost phase gets no power at all.
+   * One phase of a three-phase supply fails, for one connector or with connectorId 0 for all of them.
+   * Charging continues on the remaining phases, reported as UnderVoltage. A single-phase car on the lost phase gets no power at all.
    */
   public async phaseLoss(phase: Phase, options: FaultOptions = {}): Promise<void> {
     const { connectorId = 1, recoverAfterMs } = options;
     this.requireTarget(connectorId);
-    this.client.setPhaseLost(phase, true);
+    this.client.losePhase(phase, connectorId);
     await this.client.setConnectorWarning(
       connectorId, 'UnderVoltage' as ChargePointErrorCode, { info: `Phase ${phase} lost`, ...options });
     await this.recover(connectorId, recoverAfterMs);
@@ -91,11 +88,8 @@ export class ChargerSimulator {
   /** Ends any fault on the connector and restores the original power, phases and temperature. */
   public async clearFault(connectorId = 1): Promise<void> {
     this.requireTarget(connectorId);
-    if (this.ampsBeforeDerating !== null) {
-      this.client.setPower(this.ampsBeforeDerating);
-      this.ampsBeforeDerating = null;
-    }
-    this.client.restorePhases();
+    this.client.setDerating(connectorId);
+    this.client.restorePhases(connectorId);
     for (const id of this.targets(connectorId)) this.client.setTemperature(NORMAL_TEMPERATURE, id);
     await this.client.setConnectorError(connectorId, 'NoError' as ChargePointErrorCode);
   }

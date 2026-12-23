@@ -403,11 +403,29 @@ export const openApiSpec = {
         tags: ['Control'],
         summary: 'Adjust amps/volts for meter simulation',
         operationId: 'controlPower',
-        requestBody: { $ref: '#/components/requestBodies/PowerConfigBody' },
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  evseId: { type: 'string' },
+                  connectorId: { type: 'integer', minimum: 1, description: 'Limit one connector (amps and phases); leave both out to remove the limit' },
+                  amps: { type: 'number', minimum: 0, default: 16, description: 'Per phase' },
+                  volts: { type: 'number', minimum: 0, default: 230 },
+                  phases: { type: 'integer', enum: [1, 3], default: 1 },
+                  shared: { type: 'boolean', default: false, description: 'Divide amps over the charging connectors' },
+                },
+              },
+            },
+          },
+        },
         responses: {
           '200': { description: 'Power updated' },
           '400': { $ref: '#/components/responses/BadRequest' },
           '404': { $ref: '#/components/responses/NotFound' },
+          '422': { description: 'Unknown connector' },
         },
       },
     },
@@ -1082,7 +1100,6 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
                 evseId: { type: 'string' },
                 amps: { type: 'number', minimum: 0, default: 16 },
                 volts: { type: 'number', minimum: 0, default: 230 },
-                phases: { type: 'integer', enum: [1, 3], default: 1 },
               },
             },
           },

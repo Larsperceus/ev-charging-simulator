@@ -25,7 +25,7 @@ export function registerEvseRoutes<TEntry extends {
   connectors: number;
   csmsUrl: string;
   client: {
-    getStateAll(): Array<{ id: number; state: string; transactionId: number | null; watts?: number; soc?: number }>;
+    getStateAll(): Array<{ id: number; state: string; transactionId: number | null; watts?: number; amps?: number; soc?: number }>;
     getPower(): { watts: number; volts: number; amps: number };
     getTransactionId(id: number): number | null;
     isConnected(): boolean;
@@ -214,7 +214,7 @@ export function registerEvseRoutes<TEntry extends {
       currentPower: c.watts ?? (c.state === 'Charging' ? power.watts : 0),
       soc: c.soc,
       voltage: power.volts,
-      current: c.state === 'Charging' ? power.amps : 0,
+      current: c.amps ?? (c.state === 'Charging' ? power.amps : 0),
       timestamp: new Date().toISOString()
     }));
 

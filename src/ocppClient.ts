@@ -72,7 +72,12 @@ interface Connector {
   reservedIdTag?: string | null;
   reservationExpiryAt?: number | null;
   reservationTimer?: NodeJS.Timeout | null;
+  starting?: boolean;
+  inoperativeWhenIdle?: boolean;
 }
+
+/** Feature profiles with actual handlers; a brand profile cannot advertise more than this. */
+const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'RemoteTrigger', 'Reservation'];
 
 interface PowerModel {
   amps: number;  // default 16
@@ -114,6 +119,7 @@ export class OcppClient {
 
   private connected = false;
   private bootStatus: string | null = null;
+  private interruptedTransactions: OcppPayload[] = [];
   private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
   private lastMessageAt: number | null = null;
@@ -134,7 +140,13 @@ export class OcppClient {
     for (const item of defaultConfiguration) {
       this.configuration.set(item.key, { readonly: item.readonly, value: item.value });
     }
+    this.configuration.set('NumberOfConnectors', { readonly: true, value: String(connectorCount) });
     if (this.brandProfile?.supportedProfiles?.length) {
+      const supported = this.brandProfile.supportedProfiles;
+      this.configuration.set('SupportedFeatureProfiles', {
+        readonly: true,
+        value: IMPLEMENTED_FEATURE_PROFILES.filter(name => supported.includes(name)).join(',')
+      });
       this.configuration.set('SupportedProfiles', {
         readonly: true,
         value: this.brandProfile.supportedProfiles.join(',')
@@ -356,13 +368,13 @@ export class OcppClient {
 
       if (this.bootStatus === 'Accepted') {
         this.connected = true;
-        this.stationState = ConnectorState.Available;
+        this.stationState = this.deriveStationState();
         if (interval) {
           this.heartbeatPeriod = interval * 1000;
           this.log.info(`💓 Heartbeat negotiated → ${interval}s`);
         }
         this.startHeartbeat();
-        await this.safeCall('StatusNotification', this.statusPayload(1, ConnectorState.Available));
+        await this.syncAfterBoot();
         if (this.ws === ws) this.settleConnect();
         return;
       }
@@ -387,6 +399,24 @@ export class OcppClient {
     }
   }
 
+  /** Tells the CSMS the real connector states and picks up transactions that outlived the connection. */
+  private async syncAfterBoot(): Promise<void> {
+    for (const c of this.connectors.values()) {
+      if (c.transactionId != null) this.startMeterLoop(c);
+    }
+    for (const stop of this.interruptedTransactions.splice(0)) {
+      await this.safeCall('StopTransaction', stop);
+    }
+    for (const c of this.connectors.values()) {
+      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+    }
+  }
+
+  private deriveStationState(): ConnectorState {
+    const all = [...this.connectors.values()];
+    return (all.find(c => c.transactionId != null) ?? all[0])?.state ?? ConnectorState.Available;
+  }
+
   private settleConnect(error?: Error): void {
     if (error) this.rejectConnectPromise?.(error);
     else this.resolveConnectPromise?.();
@@ -397,6 +427,8 @@ export class OcppClient {
 
   public async disconnectWs() {
     this.shouldReconnect = false;
+    this.connected = false; // not only on 'close', so an immediate reconnect opens a new socket
+    this.stationState = ConnectorState.Unavailable;
     this.stopTimers();
     this.rejectAllPendingRequests('Disconnected by control command');
     if (this.rejectConnectPromise) {
@@ -509,6 +541,8 @@ export class OcppClient {
       }
     }
 
+    const statesBeforeReboot = new Map([...this.connectors.values()].map(c => [c.id, c.state]));
+
     // Notify Unavailable (common practice before restart)
     await this.safeCall('StatusNotification', this.statusPayload(0, ConnectorState.Unavailable));
     for (const c of this.connectors.values()) {
@@ -524,8 +558,31 @@ export class OcppClient {
     if (this.ws && this.ws.readyState === this.ws.OPEN) this.ws.close(1000);
     if (this.ws && this.ws.readyState === this.ws.CONNECTING) this.ws.terminate();
 
+    // Connector state as it will be reported after the restart
+    this.connected = false;
+    for (const c of this.connectors.values()) {
+      if (c.transactionId != null) {
+        // Hard reset: the transaction is cut off now and reported once we are accepted again
+        this.interruptedTransactions.push({
+          timestamp: new Date().toISOString(),
+          transactionId: c.transactionId,
+          meterStop: c.meterValueWh,
+          reason: 'HardReset',
+          idTag: c.idTag || '000000'
+        });
+        c.transactionId = null;
+        c.state = this.takeIdleState(c);
+        continue;
+      }
+      const before = statesBeforeReboot.get(c.id);
+      c.state = before === ConnectorState.Unavailable || before === ConnectorState.Faulted
+        ? before
+        : ConnectorState.Available;
+    }
+
     // Wait to simulate power cycle / restart
     await new Promise(res => setTimeout(res, this.rebootDelayMs));
+    if (!this.shouldReconnect) return; // disconnected or shut down in the meantime
 
     // Reconnect (your connect() already sends BootNotification & sets Available)
     this.reconnectWs();
@@ -751,6 +808,11 @@ export class OcppClient {
         this.handleReserveNow(uniqueId, payload as { connectorId: number; expiryDate: string; idTag: string; reservationId: number });
         break;
 
+      case 'DataTransfer':
+        // Part of Core, so it must be answered; the simulator knows no vendor extensions
+        this.sendCallResult(uniqueId, { status: 'UnknownVendorId' }, 'DataTransfer.CALLRESULT');
+        break;
+
       case 'CancelReservation':
         this.handleCancelReservation(uniqueId, payload as { reservationId: number });
         break;
@@ -761,27 +823,60 @@ export class OcppClient {
   }
 
   private async handleRemoteStart(uniqueId: string, payload: { connectorId?: number; idTag: string }) {
-    const connectorId = payload.connectorId ?? 1;
-    const c = this.connectors.get(connectorId);
-    if (!c || this.isBootRefused()) {
-      this.sendCallResult(uniqueId, { status: 'Rejected' }, 'RemoteStartTransaction.CALLRESULT');
+    const reply = (status: 'Accepted' | 'Rejected') =>
+      this.sendCallResult(uniqueId, { status }, 'RemoteStartTransaction.CALLRESULT');
+
+    const c = this.connectorForRemoteStart(payload);
+    if (!c) {
+      reply('Rejected');
       return;
     }
 
-    if (!this.canStartWithIdTag(c, payload.idTag)) {
-      this.sendCallResult(uniqueId, { status: 'Rejected' }, 'RemoteStartTransaction.CALLRESULT');
-      return;
+    await this.whileStarting(c, async () => {
+      if (await this.authorize(payload.idTag) !== 'Accepted') {
+        reply('Rejected');
+        return;
+      }
+      reply('Accepted');
+      await this.beginTransaction(c, payload.idTag);
+    });
+  }
+
+  private isBusy(c: Connector): boolean {
+    return c.starting === true || c.transactionId != null;
+  }
+
+  private connectorForRemoteStart(payload: { connectorId?: number; idTag: string }): Connector | null {
+    if (this.isBootRefused()) return null;
+    // Without a connectorId the charge point picks one itself: prefer a free connector
+    const c = payload.connectorId != null
+      ? this.connectors.get(payload.connectorId)
+      : [...this.connectors.values()].find(conn => conn.state === ConnectorState.Available && !this.isBusy(conn))
+        ?? this.connectors.get(1);
+    if (!c || this.isBusy(c) || !this.canStartWithIdTag(c, payload.idTag)) return null;
+    return c;
+  }
+
+  /** Claims the connector for the whole authorize/start sequence, so a second start cannot interleave. */
+  private async whileStarting<T>(c: Connector, fn: () => Promise<T>): Promise<T> {
+    c.starting = true;
+    try {
+      return await fn();
+    } finally {
+      c.starting = false;
+      if (c.inoperativeWhenIdle && c.transactionId == null) {
+        c.state = this.takeIdleState(c);
+        this.stationState = c.state;
+        void this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+      }
     }
+  }
 
-    const authorizeStatus = await this.authorize(payload.idTag);
-    if (authorizeStatus !== 'Accepted') {
-      this.sendCallResult(uniqueId, { status: 'Rejected' }, 'RemoteStartTransaction.CALLRESULT');
-      return;
-    }
-
-    this.sendCallResult(uniqueId, { status: 'Accepted' }, 'RemoteStartTransaction.CALLRESULT');
-
-    await this.beginTransaction(c, payload.idTag);
+  /** State for a connector that just became idle, honouring a scheduled ChangeAvailability. */
+  private takeIdleState(c: Connector): ConnectorState {
+    const state = c.inoperativeWhenIdle ? ConnectorState.Unavailable : ConnectorState.Available;
+    c.inoperativeWhenIdle = false;
+    return state;
   }
 
   /** Runs Preparing -> StartTransaction -> Charging. Frees the connector and rethrows if the CSMS refuses. */
@@ -883,7 +978,12 @@ export class OcppClient {
       this.sendCallError(uniqueId, result.error, result.message);
       return;
     }
-    this.sendCallResult(uniqueId, { status: result.status }, 'UpdateFirmware.CALLRESULT');
+    if (result.status === 'Rejected') {
+      this.sendCallError(uniqueId, 'GenericError', 'Firmware update already in progress');
+      return;
+    }
+    // UpdateFirmware.conf has no fields
+    this.sendCallResult(uniqueId, {}, 'UpdateFirmware.CALLRESULT');
   }
 
   private handleGetDiagnostics(uniqueId: string, payload: { location: string }) {
@@ -1023,14 +1123,14 @@ export class OcppClient {
     if (!this.connected) return { ok: false, reason: 'not_connected' };
     const c = this.connectors.get(connectorId);
     if (!c) return { ok: false, reason: 'connector_not_found' };
-    if (c.transactionId != null) return { ok: false, reason: 'already_charging' };
+    if (this.isBusy(c)) return { ok: false, reason: 'already_charging' };
     if (!this.canStartWithIdTag(c, idTag)) return { ok: false, reason: 'reservation_conflict' };
 
-    const authorizeStatus = await this.authorize(idTag);
-    if (authorizeStatus !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
-
-    await this.beginTransaction(c, idTag);
-    return { ok: true, transactionId: c.transactionId };
+    return this.whileStarting<LocalStartResult>(c, async () => {
+      if (await this.authorize(idTag) !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
+      await this.beginTransaction(c, idTag);
+      return { ok: true, transactionId: c.transactionId };
+    });
   }
 
   public async stopConnector(connectorId = 1): Promise<LocalStopResult> {
@@ -1069,9 +1169,9 @@ export class OcppClient {
       return true;
     }
 
-    c.state = ConnectorState.Available;
-    this.stationState = ConnectorState.Available;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Available, ChargePointErrorCode.NoError));
+    c.state = this.takeIdleState(c);
+    this.stationState = c.state;
+    await this.safeCall('StatusNotification', this.statusPayload(connectorId, c.state, ChargePointErrorCode.NoError));
     return true;
   }
 
@@ -1108,9 +1208,9 @@ export class OcppClient {
 
     c.transactionId = null;
     if (c.errorCode === ChargePointErrorCode.NoError) {
-      c.state = ConnectorState.Available;
-      this.stationState = ConnectorState.Available;
-      await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Available, ChargePointErrorCode.NoError));
+      c.state = this.takeIdleState(c);
+      this.stationState = c.state;
+      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state, ChargePointErrorCode.NoError));
     }
   }
 
@@ -1245,6 +1345,10 @@ export class OcppClient {
     return true;
   }
 
+  private isAlfenNg9xx(): boolean {
+    return this.brandProfile?.name.toLowerCase() === 'alfen' || /^NG9/i.test(this.bootOpts.chargePointModel);
+  }
+
   private validateNg9xxFirmwarePath(targetVersion: string, location: string): string | null {
     const currentVersion = this.bootOpts.firmwareVersion;
     const locationValue = location.toLowerCase();
@@ -1352,32 +1456,28 @@ export class OcppClient {
   }
 
   public applyChangeAvailability(payload: { connectorId: number; type: 'Operative' | 'Inoperative' }) {
-    const targetState: ConnectorState = payload.type === 'Operative' ? ConnectorState.Available : ConnectorState.Unavailable;
-
-    if (payload.connectorId === 0) {
-      for (const c of this.connectors.values()) {
-        if (c.transactionId != null) {
-          this.doStopConnector(c, 'Remote').catch(() => undefined);
-        }
-        c.state = targetState;
-        this.safeCall('StatusNotification', this.statusPayload(c.id, targetState));
-      }
-      this.stationState = targetState;
-      return { status: 'Accepted' as const };
-    }
-
-    const c = this.connectors.get(payload.connectorId);
-    if (!c) {
+    const inoperative = payload.type === 'Inoperative';
+    const targets = payload.connectorId === 0
+      ? [...this.connectors.values()]
+      : [...this.connectors.values()].filter(c => c.id === payload.connectorId);
+    if (targets.length === 0) {
       return { status: 'Rejected' as const };
     }
 
-    if (c.transactionId != null) {
-      this.doStopConnector(c, 'Remote').catch(() => undefined);
+    let scheduled = false;
+    for (const c of targets) {
+      // OCPP 1.6: a running transaction is not interrupted, the change applies once it ends
+      if (this.isBusy(c)) {
+        c.inoperativeWhenIdle = inoperative;
+        scheduled ||= inoperative;
+        continue;
+      }
+      c.inoperativeWhenIdle = false;
+      c.state = inoperative ? ConnectorState.Unavailable : ConnectorState.Available;
+      this.stationState = c.state;
+      this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     }
-    c.state = targetState;
-    this.stationState = targetState;
-    this.safeCall('StatusNotification', this.statusPayload(c.id, targetState));
-    return { status: 'Accepted' as const };
+    return { status: scheduled ? 'Scheduled' as const : 'Accepted' as const };
   }
 
   public applyClearCache() {
@@ -1425,23 +1525,18 @@ export class OcppClient {
   }
 
   public async applyRemoteStart(payload: { connectorId?: number; idTag: string }) {
-    const connectorId = payload.connectorId ?? 1;
-    const c = this.connectors.get(connectorId);
-    if (!c || this.isBootRefused()) {
-      return { status: 'Rejected' as const };
-    }
-    if (!this.canStartWithIdTag(c, payload.idTag)) {
+    const c = this.connectorForRemoteStart(payload);
+    if (!c) {
       return { status: 'Rejected' as const };
     }
 
-    const authorizeStatus = await this.authorize(payload.idTag);
-    if (authorizeStatus !== 'Accepted') {
-      return { status: 'Rejected' as const };
-    }
-
-    await this.beginTransaction(c, payload.idTag);
-
-    return { status: 'Accepted' as const };
+    return this.whileStarting(c, async () => {
+      if (await this.authorize(payload.idTag) !== 'Accepted') {
+        return { status: 'Rejected' as const };
+      }
+      await this.beginTransaction(c, payload.idTag);
+      return { status: 'Accepted' as const };
+    });
   }
 
   public async applyRemoteStop(payload: { transactionId?: number; connectorId?: number }) {
@@ -1513,7 +1608,8 @@ export class OcppClient {
       return { status: 'Rejected' as const, error: 'SecurityError', message: 'Firmware host not allowed' };
     }
 
-    const requireChecksum = (process.env.FIRMWARE_REQUIRE_CHECKSUM ?? 'true').toLowerCase() !== 'false';
+    // Off by default: the OCPP 1.6 UpdateFirmware.req has no checksum field
+    const requireChecksum = (process.env.FIRMWARE_REQUIRE_CHECKSUM ?? '').toLowerCase() === 'true';
     const checksum = typeof payload.checksum === 'string' ? payload.checksum.trim() : '';
     if (requireChecksum && checksum.length < 8) {
       return { status: 'Rejected' as const, error: 'SecurityError', message: 'Firmware checksum is required' };
@@ -1529,7 +1625,9 @@ export class OcppClient {
         ? payload.version.trim()
         : this.resolveFirmwareVersion(payload.location);
 
-    const pathValidationError = this.validateNg9xxFirmwarePath(targetVersion, payload.location);
+    const pathValidationError = this.isAlfenNg9xx()
+      ? this.validateNg9xxFirmwarePath(targetVersion, payload.location)
+      : null;
     if (pathValidationError) {
       return { status: 'Rejected' as const, error: 'SecurityError', message: pathValidationError };
     }

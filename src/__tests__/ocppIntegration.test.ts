@@ -421,7 +421,7 @@ describe('OCPP integration', () => {
     } ]));
 
     const fwResult = await waitFor(() => responses.find(msg => msg[0] === 3 && msg[1] === 'fw-1'));
-    expect(fwResult[2].status).toBe('Accepted');
+    expect(fwResult[2]).toEqual({});
 
     await waitFor(() => (statuses.length === 4 ? statuses : undefined));
     expect(statuses).toEqual(['Downloading', 'Downloaded', 'Installing', 'Installed']);

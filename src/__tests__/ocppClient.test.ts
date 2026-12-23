@@ -35,7 +35,7 @@ function createClientWithFirmware(firmwareVersion: string) {
     `EVSE-${firmwareVersion}`,
     {
       chargeBoxSerialNumber: `EVSE-${firmwareVersion}`,
-      chargePointModel: 'MODEL',
+      chargePointModel: 'NG910-60023',
       chargePointSerialNumber: `EVSE-${firmwareVersion}`,
       chargePointVendor: 'VENDOR',
       firmwareVersion

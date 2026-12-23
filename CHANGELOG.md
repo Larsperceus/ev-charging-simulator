@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `BootNotification` status is respected: the charger is only connected after `Accepted`, and retries after the returned interval on `Pending` or `Rejected`.
 - A CSMS error on `StartTransaction` (after a remote start) or `FirmwareStatusNotification` no longer crashes the process. A connector whose `StartTransaction` fails returns to `Available`.
 - `ConnectorState` is exported as a runtime value, not only as a type.
+- After a reconnect the charger reports the actual state of every connector and resumes meter values for running transactions.
+- A transaction cut off by a hard reset is reported with `StopTransaction` (reason `HardReset`) after the restart. Connectors no longer stay `Unavailable` internally after a reset.
+- A start on a connector that is already starting or charging is rejected. A remote start without `connectorId` uses a free connector.
+- `ChangeAvailability` to `Inoperative` during a transaction answers `Scheduled` and takes effect when the transaction ends.
+- `UpdateFirmware` works with a standard OCPP 1.6 payload and gets an empty response, as the spec requires. The Alfen NG9xx upgrade path only applies to Alfen chargers.
+- `NumberOfConnectors` matches the configured number of connectors.
+
+### Changed
+- `FIRMWARE_REQUIRE_CHECKSUM` now defaults to `false`.
+- `SupportedFeatureProfiles` only lists implemented profiles; SmartCharging and LocalAuthListManagement (and the SmartCharging configuration keys) are no longer advertised.
+- `DataTransfer` from the CSMS is answered with `UnknownVendorId` instead of `NotSupported`.
 
 ## [1.1.0] - 2026-06-19
 

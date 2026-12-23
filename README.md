@@ -87,7 +87,7 @@ The charger will automatically reconnect on disconnect (exponential backoff, 2 s
 
 #### `disconnect(): Promise<void>`
 
-Closes the WebSocket without preventing reconnection. The charger will reconnect on the next attempt. Use `shutdown()` if you want to stop it permanently.
+Closes the WebSocket and stops automatic reconnection. Call `reconnect()` or `connect()` to come back online; a running transaction is resumed. Use `shutdown()` when you are done with the charger.
 
 #### `reconnect(): Promise<void>`
 
@@ -502,7 +502,7 @@ console.log(startTx?.payload);
 | `ACE_LOGIN_PASSWORD` | _(empty)_ | Password for the ACE compatibility HTTP API |
 | `LOG_OCPP_TRAFFIC` | `false` | Set to `true` to log every OCPP frame to stdout |
 | `FIRMWARE_ALLOWED_HOSTS` | _(any)_ | Comma-separated list of allowed firmware update hostnames |
-| `FIRMWARE_REQUIRE_CHECKSUM` | `true` | Set to `false` to skip firmware update checksum validation |
+| `FIRMWARE_REQUIRE_CHECKSUM` | `false` | Set to `true` to reject firmware updates without a `checksum` (not part of standard OCPP 1.6) |
 
 ---
 

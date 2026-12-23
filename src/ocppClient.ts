@@ -96,6 +96,24 @@ interface PowerModel {
   phases: 1 | 3; // default 1
 }
 
+/** HTTP Basic Auth on the WebSocket (OCPP security profiles 1 and 2). */
+export type AuthOptions = {
+  password: string;
+  /** Default: the identity of the charge point, as OCPP prescribes. */
+  username?: string;
+};
+
+/** For wss:// endpoints. Contents in PEM format, not paths. */
+export type TlsOptions = {
+  /** Trusts a private CA or self-signed certificate. */
+  ca?: string | Buffer;
+  /** Client certificate and key (OCPP security profile 3). */
+  cert?: string | Buffer;
+  key?: string | Buffer;
+  /** Set to false to accept any server certificate. Only for test environments. */
+  rejectUnauthorized?: boolean;
+};
+
 /** What a single connector can deliver, on top of the limits of the station. */
 export type ConnectorPower = { amps?: number; phases?: 1 | 3 };
 
@@ -201,6 +219,8 @@ export class OcppClient {
 
   /** When set, a start waits for plugIn() for up to ConnectionTimeOut seconds. */
   public requirePlugIn = false;
+  public auth: AuthOptions | null = null;
+  public tls: TlsOptions = {};
   private hbTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private alignedTimer: NodeJS.Timeout | null = null;
@@ -1001,8 +1021,10 @@ export class OcppClient {
       headers: {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
-        'Sec-WebSocket-Protocol': 'ocpp1.6'
-      }
+        'Sec-WebSocket-Protocol': 'ocpp1.6',
+        ...(this.auth ? { Authorization: this.basicAuthHeader(this.auth) } : {})
+      },
+      ...this.tls
     });
     this.ws = ws;
 
@@ -1060,6 +1082,11 @@ export class OcppClient {
       });
 
     return connectPromise;
+  }
+
+  private basicAuthHeader({ username, password }: AuthOptions): string {
+    const credentials = `${username ?? this.bootOpts.chargeBoxSerialNumber}:${password}`;
+    return `Basic ${Buffer.from(credentials).toString('base64')}`;
   }
 
   /** Sends BootNotification; the charger only counts as connected once the CSMS accepts it. */
@@ -2365,14 +2392,15 @@ export class OcppClient {
 
   public applyGetConfiguration(payload: { key?: string[] }) {
     const keys = Array.isArray(payload?.key) ? payload.key : undefined;
-    const configurationKey = [] as Array<{ key: string; readonly: boolean; value: string }>;
+    const configurationKey = [] as Array<{ key: string; readonly: boolean; value?: string }>;
     const unknownKey: string[] = [];
 
     if (keys && keys.length > 0) {
       const filtered = filterConfigurationKeys(this.brandProfile, keys);
       for (const key of filtered) {
         const cfg = this.configuration.get(key);
-        if (cfg) configurationKey.push({ key, readonly: cfg.readonly, value: cfg.value });
+        if (key === 'AuthorizationKey') configurationKey.push({ key, readonly: false }); // write-only
+        else if (cfg) configurationKey.push({ key, readonly: cfg.readonly, value: cfg.value });
         else unknownKey.push(key);
       }
       for (const key of keys) {
@@ -2407,6 +2435,15 @@ export class OcppClient {
 
       this.chargerPassword = parsed.newPassword;
       this.configuration.set('PW-SetChargerPassword', { readonly: false, value: '***' });
+      return { status: 'Accepted' as const };
+    }
+
+    if (key === 'AuthorizationKey') {
+      if (value.length < 16 || value.length > 40) return { status: 'Rejected' as const };
+      this.auth = { ...this.auth, password: value };
+      // The new password is used from the next connection on, so make one after answering
+      const ws = this.ws;
+      setTimeout(() => { if (this.ws === ws && ws?.readyState === WebSocket.OPEN) ws.close(1000); }, 50);
       return { status: 'Accepted' as const };
     }
 

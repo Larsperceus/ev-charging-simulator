@@ -2,7 +2,7 @@ import { loadBrandProfiles, selectBrandProfile, type BrandProfile, type BrandPro
 import { loadEvseConfig, normalizeEvseConfigObject, type EvseConfigEntry } from './evseConfig.js';
 import {
   type BootOptions, OcppClient, type CallOverride, type ConnectorState, type LocalStartResult,
-  type ConnectorPower, type LocalStopResult, type MeterOptions,
+  type ConnectorPower, type LocalStopResult, type MeterOptions, type TlsOptions,
 } from './ocppClient.js';
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
@@ -11,7 +11,7 @@ import type { TrafficEvent } from './trafficBus.js';
 
 const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
 
-export type ChargerProperties = EvseConfigEntry & { evseId: string; meter?: MeterOptions };
+export type ChargerProperties = EvseConfigEntry & { evseId: string; meter?: MeterOptions; tls?: TlsOptions };
 
 export type ChargerOptions = {
   csmsUrl?: string;
@@ -89,6 +89,8 @@ export class Charger {
     }
 
     this.client.requirePlugIn = properties.requirePlugIn === true;
+    this.client.auth = properties.auth ?? null;
+    this.client.tls = properties.tls ?? {};
 
     if (properties.meter) {
       this.client.configureMeter(properties.meter);

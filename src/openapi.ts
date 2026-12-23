@@ -498,6 +498,37 @@ export const openApiSpec = {
         },
       },
     },
+    '/control/fast-forward': {
+      post: {
+        tags: ['Control'],
+        summary: 'Charge for a number of minutes without waiting',
+        description: 'Moves the clock and the meters of the charger forward and sends MeterValues for every interval.',
+        operationId: 'controlFastForward',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['minutes'],
+                properties: {
+                  evseId: { type: 'string' },
+                  connectorId: { type: 'integer', minimum: 1, description: 'Default: all running transactions' },
+                  minutes: { type: 'number', minimum: 0, exclusiveMinimum: true, maximum: 44640 },
+                  intervalMinutes: { type: 'number', minimum: 1, default: 15 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { $ref: '#/components/responses/Ok' },
+          '400': { $ref: '#/components/responses/Error' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '422': { description: 'Unknown connector, or no running transaction' },
+        },
+      },
+    },
     '/control/unplug': {
       post: {
         tags: ['Control'],

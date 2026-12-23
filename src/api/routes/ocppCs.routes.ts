@@ -16,7 +16,7 @@ type ParserString = (
 export function registerOcppCsRoutes<TEntry extends {
   evseId: string;
   client: {
-    applyGetConfiguration(payload: { key?: string[] }): { configurationKey: Array<{ key: string; readonly: boolean; value: string }>; unknownKey: string[] };
+    applyGetConfiguration(payload: { key?: string[] }): { configurationKey: Array<{ key: string; readonly: boolean; value?: string }>; unknownKey: string[] };
     applyChangeConfiguration(payload: { key: string; value: string }): { status: string };
     applyChangeAvailability(payload: { connectorId: number; type: 'Operative' | 'Inoperative' }): { status: string };
     applyClearCache(): { status: string };

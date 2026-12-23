@@ -29,6 +29,8 @@ export function buildClientsFromConfig(params: {
       client.configurePower(entry.power);
     }
     client.requirePlugIn = entry.requirePlugIn === true;
+    const password = process.env.CSMS_PASSWORD;
+    client.auth = entry.auth ?? (password ? { password } : null);
 
     return {
       evseId,

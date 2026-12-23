@@ -562,6 +562,14 @@ describe('POST /control/simulate', () => {
     await car('power', { connectorId: 1, amps: 0 }).expect(400);
     await car('power', { connectorId: 9, amps: 10 }).expect(422);
     await car('unplug', { connectorId: 9 }).expect(422);
+    await car('fast-forward', { minutes: 60 }).expect(422);
+    await car('fast-forward').expect(400);
+    await car('fast-forward', { minutes: 0 }).expect(400);
+    await car('fast-forward', { minutes: 1e9 }).expect(400);
+    await car('start').expect(200);
+    const forwarded = await car('fast-forward', { minutes: 60 }).expect(200);
+    expect(forwarded.body.connectors[0].soc).toBeGreaterThan(50);
+    await car('stop').expect(200);
     await car('unplug').expect(200);
 
     await post('power-loss', { forMs: 600 }).expect(202);

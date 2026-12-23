@@ -1,7 +1,7 @@
 import { readFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { logger } from './utils/logger.js';
-import type { BootOptions, PowerOptions } from './ocppClient.js';
+import type { AuthOptions, BootOptions, PowerOptions } from './ocppClient.js';
 
 export type EvseConfigEntry = {
   evseId: string;
@@ -11,6 +11,8 @@ export type EvseConfigEntry = {
   power?: PowerOptions;
   /** A start waits for a car to be plugged in, for up to ConnectionTimeOut seconds. Default false. */
   requirePlugIn?: boolean;
+  /** HTTP Basic Auth on the connection to the CSMS. */
+  auth?: AuthOptions;
   boot?: Partial<BootOptions>;
   location?: { id?: string; name?: string };
   locationId?: string;
@@ -164,6 +166,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
                 brand: typeof value.brand === 'string' ? value.brand as string : undefined,
                 power: value.power as EvseConfigEntry['power'],
                 ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+                ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
                 boot: value.boot as EvseConfigEntry['boot'],
                 locationId,
                 location: { id: locationId, name: locationName },
@@ -189,6 +192,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
           brand: typeof value.brand === 'string' ? value.brand : undefined,
           power: value.power,
           ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+          ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
           boot: value.boot,
           locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
           location: typeof value.locationId === 'string' && locations[value.locationId]
@@ -247,6 +251,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
               brand: typeof value.brand === 'string' ? value.brand as string : undefined,
               power: value.power as EvseConfigEntry['power'],
               ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+              ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
               boot: value.boot as EvseConfigEntry['boot'],
               locationId,
               location: { id: locationId, name: locationName },
@@ -272,6 +277,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
         brand: typeof value.brand === 'string' ? value.brand : undefined,
         power: value.power,
         ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+        ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
         boot: value.boot,
         locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
         location: typeof value.locationId === 'string' && locations[value.locationId]

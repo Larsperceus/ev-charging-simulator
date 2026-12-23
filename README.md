@@ -49,6 +49,8 @@ type ChargerProperties = {
   boot?: Partial<BootOptions>;
   brand?: string;           // brand profile name for vendor-specific behaviour
   meter?: MeterOptions;     // see "Predictable metering"
+  auth?: { password: string; username?: string }; // see "Security"
+  tls?: { ca?; cert?; key?; rejectUnauthorized? }; // see "Security"
   requirePlugIn?: boolean;  // a start waits for plugIn(), see "Starting without a car"
 };
 
@@ -317,6 +319,22 @@ curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: applic
 
 Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
 
+### Security
+
+```typescript
+new Charger({
+  evseId: 'EV-001',
+  csmsUrl: 'wss://csms.example.com/ocpp1.6',
+  auth: { password: process.env.CHARGER_PASSWORD! },   // username defaults to the charge point identity
+  tls: { ca: readFileSync('ca.pem') },                 // only needed for a private CA
+});
+```
+
+- `auth` sends HTTP Basic Auth (OCPP security profiles 1 and 2). If the CSMS refuses it, `connect()` rejects with the HTTP status.
+- Add `cert` and `key` to `tls` for a client certificate (security profile 3).
+- When the CSMS changes `AuthorizationKey` (16 to 40 characters), the charger reconnects with the new password. The key cannot be read back, but it is visible in `messages()` and the traffic log.
+- The standalone server uses `auth` from `evse-config.json`, or else the environment variable `CSMS_PASSWORD` for all chargers. Set `NODE_EXTRA_CA_CERTS` for a private CA.
+
 ### Starting without a car
 
 By default charging begins as soon as a transaction is started. With `requirePlugIn: true` a start waits for a car, for up to `ConnectionTimeOut` seconds (`0` waits forever):
@@ -453,7 +471,7 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 
 On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
 
-`fastForward()` applies to all running transactions, unless you pass a `connectorId`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
+`fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 
 ---
 
@@ -690,6 +708,7 @@ console.log(startTx?.payload);
 | Variable | Default | Description |
 |---|---|---|
 | `CSMS_URL` | `ws://localhost:9000/ocpp1.6` | Default CSMS endpoint when not set in constructor |
+| `CSMS_PASSWORD` | _(empty)_ | Basic Auth password for chargers of the standalone server without their own `auth` |
 | `ACE_LOGIN_PASSWORD` | _(empty)_ | Password for the ACE compatibility HTTP API |
 | `LOG_OCPP_TRAFFIC` | `false` | Set to `true` to log every OCPP frame to stdout |
 | `FIRMWARE_ALLOWED_HOSTS` | _(any)_ | Comma-separated list of allowed firmware update hostnames |

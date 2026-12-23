@@ -5,7 +5,7 @@ export function parseOptionalFiniteNumber(
   value: unknown,
   fieldName: string,
   res: express.Response,
-  options?: { min?: number },
+  options?: { min?: number; max?: number },
 ) {
   if (value == null) return undefined;
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -16,6 +16,10 @@ export function parseOptionalFiniteNumber(
     sendError(res, 400, 'bad_request', `${fieldName} must be >= ${options.min}`);
     return null;
   }
+  if (options?.max != null && value > options.max) {
+    sendError(res, 400, 'bad_request', `${fieldName} must be <= ${options.max}`);
+    return null;
+  }
 
   return value;
 }
@@ -24,7 +28,7 @@ export function parseOptionalInteger(
   value: unknown,
   fieldName: string,
   res: express.Response,
-  options?: { min?: number },
+  options?: { min?: number; max?: number },
 ) {
   if (value == null) return undefined;
   if (typeof value !== 'number' || !Number.isInteger(value)) {
@@ -33,6 +37,10 @@ export function parseOptionalInteger(
   }
   if (options?.min != null && value < options.min) {
     sendError(res, 400, 'bad_request', `${fieldName} must be >= ${options.min}`);
+    return null;
+  }
+  if (options?.max != null && value > options.max) {
+    sendError(res, 400, 'bad_request', `${fieldName} must be <= ${options.max}`);
     return null;
   }
 

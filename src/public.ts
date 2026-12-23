@@ -15,7 +15,7 @@ export type { EvOptions } from './ev.js';
 export { SimulationError } from './simulation.js';
 export type { FaultCode, FaultOptions, OverheatingOptions } from './simulation.js';
 export type { MessageFilter, WaitOptions } from './messageLog.js';
-export type { CallBehaviour, CallOverride, Measurand, MeterOptions, Phase, BootOptions, ConnectorPower, PowerOptions, LocalStartResult, LocalStopResult } from './ocppClient.js';
+export type { CallBehaviour, CallOverride, Measurand, MeterOptions, Phase, AuthOptions, TlsOptions, BootOptions, ConnectorPower, PowerOptions, LocalStartResult, LocalStopResult } from './ocppClient.js';
 
 export { trafficBus } from './trafficBus.js';
 export type { TrafficEvent } from './trafficBus.js';

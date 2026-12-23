@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three-phase charging (`power.phases`), values per phase, and `simulate.phaseLoss()`.
 - Measurands `Power.Offered`, `Current.Offered` and `Temperature`; `simulate.overheating({ rampMs })` lets the temperature climb first.
 - `StatusNotification` includes a `timestamp`.
+- `auth` for HTTP Basic Auth and `tls` for private CAs and client certificates. The CSMS can change the password with `AuthorizationKey`.
+- `POST /control/fast-forward`.
 - `requirePlugIn`: a start waits for a car and gives up after `ConnectionTimeOut`.
 - `ClockAlignedDataInterval`, `MeterValuesAlignedData`, `AuthorizeRemoteTxRequests`, `LocalPreAuthorize` and `WebSocketPingInterval` now have an effect.
 - Power per connector: `power.connectors`, `setConnectorPower()` and `getPower(connectorId)`, and `power.shared` to divide the power of the station over the charging connectors.

@@ -33,6 +33,7 @@ export function registerControlRoutes<TEntry extends {
     configurePower(power: PowerOptions): void;
     plugIn(ev: EvOptions, connectorId?: number): Promise<void>;
     unplug(connectorId?: number): Promise<void>;
+    fastForward(minutes: number, options?: { connectorId?: number; intervalMinutes?: number }): Promise<void>;
     getPower(connectorId?: number): { amps: number; volts: number; watts: number };
     disconnectWs(): Promise<void>;
     reconnectWs(): Promise<void>;
@@ -201,6 +202,32 @@ export function registerControlRoutes<TEntry extends {
   carRoute('/control/plug-in', (client, { batteryKwh, soc, targetSoc, maxKw, phases }, connectorId) =>
     client.plugIn({ batteryKwh, soc, targetSoc, maxKw, phases }, connectorId));
   carRoute('/control/unplug', (client, _body, connectorId) => client.unplug(connectorId));
+
+  app.post('/control/fast-forward', async (req, res) => {
+    const body = req.body ?? {};
+    const maxMinutes = 31 * 24 * 60;
+    const minutes = parseOptionalFiniteNumber(body.minutes, 'minutes', res, { min: 0, max: maxMinutes });
+    if (minutes === null) return;
+    const intervalMinutes = parseOptionalFiniteNumber(body.intervalMinutes, 'intervalMinutes', res, { min: 1 });
+    if (intervalMinutes === null) return;
+    const connectorId = parseOptionalInteger(body.connectorId, 'connectorId', res, { min: 1 });
+    if (connectorId === null) return;
+    if (minutes === undefined) {
+      sendError(res, 400, 'bad_request', 'minutes is required');
+      return;
+    }
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+
+    try {
+      await entry.client.fastForward(minutes, { connectorId, intervalMinutes });
+      res.status(200).json({ ok: true, evseId: entry.evseId, connectors: entry.client.getStateAll() });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof RangeError) sendError(res, 400, 'bad_request', message);
+      else res.status(422).json({ ok: false, reason: message });
+    }
+  });
 
   app.post('/control/simulate/:scenario', async (req, res) => {
     const body = req.body ?? {};

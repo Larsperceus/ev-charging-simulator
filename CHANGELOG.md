@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three-phase charging (`power.phases`), values per phase, and `simulate.phaseLoss()`.
 - Measurands `Power.Offered`, `Current.Offered` and `Temperature`; `simulate.overheating({ rampMs })` lets the temperature climb first.
 - `StatusNotification` includes a `timestamp`.
+- `requirePlugIn`: a start waits for a car and gives up after `ConnectionTimeOut`.
+- `ClockAlignedDataInterval`, `MeterValuesAlignedData`, `AuthorizeRemoteTxRequests`, `LocalPreAuthorize` and `WebSocketPingInterval` now have an effect.
 - Power per connector: `power.connectors`, `setConnectorPower()` and `getPower(connectorId)`, and `power.shared` to divide the power of the station over the charging connectors.
 - Offline transactions: starts, stops and meter values are queued and delivered in order after a reconnect. Known idTags can start offline (`LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId`), `StopTransaction` is retried (`TransactionMessageAttempts`), and `getQueuedMessages()` shows what is waiting.
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
@@ -43,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `FIRMWARE_REQUIRE_CHECKSUM` now defaults to `false`.
 - `SupportedFeatureProfiles` only lists implemented profiles; SmartCharging and LocalAuthListManagement (and the SmartCharging configuration keys) are no longer advertised.
+- `ChangeConfiguration` answers `NotSupported` for unknown keys, and `Rejected` for values that are not a valid number or boolean.
 - `DataTransfer` from the CSMS is answered with `UnknownVendorId` instead of `NotSupported`.
 
 ## [1.1.0] - 2026-06-19

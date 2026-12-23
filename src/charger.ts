@@ -88,6 +88,8 @@ export class Charger {
       this.client.configurePower(properties.power);
     }
 
+    this.client.requirePlugIn = properties.requirePlugIn === true;
+
     if (properties.meter) {
       this.client.configureMeter(properties.meter);
     }

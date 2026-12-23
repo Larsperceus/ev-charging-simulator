@@ -9,6 +9,8 @@ export type EvseConfigEntry = {
   csmsUrl?: string;
   brand?: string;
   power?: PowerOptions;
+  /** A start waits for a car to be plugged in, for up to ConnectionTimeOut seconds. Default false. */
+  requirePlugIn?: boolean;
   boot?: Partial<BootOptions>;
   location?: { id?: string; name?: string };
   locationId?: string;
@@ -161,6 +163,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
                 csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl as string : undefined,
                 brand: typeof value.brand === 'string' ? value.brand as string : undefined,
                 power: value.power as EvseConfigEntry['power'],
+                ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
                 boot: value.boot as EvseConfigEntry['boot'],
                 locationId,
                 location: { id: locationId, name: locationName },
@@ -185,6 +188,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
           csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl : undefined,
           brand: typeof value.brand === 'string' ? value.brand : undefined,
           power: value.power,
+          ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
           boot: value.boot,
           locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
           location: typeof value.locationId === 'string' && locations[value.locationId]
@@ -242,6 +246,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
               csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl as string : undefined,
               brand: typeof value.brand === 'string' ? value.brand as string : undefined,
               power: value.power as EvseConfigEntry['power'],
+              ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
               boot: value.boot as EvseConfigEntry['boot'],
               locationId,
               location: { id: locationId, name: locationName },
@@ -266,6 +271,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
         csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl : undefined,
         brand: typeof value.brand === 'string' ? value.brand : undefined,
         power: value.power,
+        ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
         boot: value.boot,
         locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
         location: typeof value.locationId === 'string' && locations[value.locationId]

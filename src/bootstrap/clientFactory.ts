@@ -28,6 +28,7 @@ export function buildClientsFromConfig(params: {
     if (entry.power) {
       client.configurePower(entry.power);
     }
+    client.requirePlugIn = entry.requirePlugIn === true;
 
     return {
       evseId,

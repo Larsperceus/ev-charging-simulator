@@ -17,7 +17,7 @@ import { Ev, type EvOptions } from './ev.js';
 
 export type LocalStartResult =
   | { ok: true; transactionId: number | null }
-  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' | 'connector_unavailable' };
+  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' | 'connector_unavailable' | 'connection_timeout' };
 
 export type LocalStopResult =
   | { ok: true }
@@ -83,6 +83,8 @@ interface Connector {
   reservationTimer?: NodeJS.Timeout | null;
   starting?: boolean;
   inoperativeWhenIdle?: boolean;
+  /** Ends the wait for a car after a start: true when it was plugged in. */
+  endCarWait?: (arrived: boolean) => void;
 }
 
 /** Feature profiles with actual handlers; a brand profile cannot advertise more than this. */
@@ -175,6 +177,15 @@ type TransactionMessage = {
 
 const MAX_QUEUED_MESSAGES = 1_000;
 
+const NUMERIC_KEYS = [
+  'HeartbeatInterval', 'MeterValueSampleInterval', 'ClockAlignedDataInterval', 'ConnectionTimeOut', 'ResetRetries',
+  'TransactionMessageAttempts', 'TransactionMessageRetryInterval', 'WebSocketPingInterval',
+];
+const BOOLEAN_KEYS = [
+  'StopTransactionOnEVSideDisconnect', 'StopTransactionOnInvalidId', 'UnlockConnectorOnEVSideDisconnect',
+  'AuthorizeRemoteTxRequests', 'LocalAuthorizeOffline', 'LocalPreAuthorize', 'AllowOfflineTxForUnknownId',
+];
+
 type PendingRequest = {
   resolve: (payload: OcppPayload) => void;
   reject: (error: Error) => void;
@@ -188,7 +199,11 @@ export class OcppClient {
   private ws: WebSocket | null = null;
   private readonly pending = new Map<string, PendingRequest>();
 
+  /** When set, a start waits for plugIn() for up to ConnectionTimeOut seconds. */
+  public requirePlugIn = false;
   private hbTimer: NodeJS.Timeout | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
+  private alignedTimer: NodeJS.Timeout | null = null;
   private heartbeatPeriod = 30_000;
   private meterPeriod = 5_000;
   public reconnectInterval = 2_000;
@@ -583,6 +598,7 @@ export class OcppClient {
     if (c.state === ConnectorState.Available) {
       await this.setConnectorStatus(connectorId, ConnectorState.Preparing);
     }
+    c.endCarWait?.(true);
   }
 
   /** Disconnects the car. During a transaction this is an EV-side disconnect. */
@@ -609,6 +625,7 @@ export class OcppClient {
   public setClock(date: Date): void {
     if (Number.isNaN(date.getTime())) throw new RangeError('Invalid date');
     this.clockOffsetMs = date.getTime() - Date.now();
+    if (this.alignedTimer) this.scheduleAlignedValues();
   }
 
   /**
@@ -626,19 +643,29 @@ export class OcppClient {
     if (running().length === 0) throw new Error('transaction_not_found');
 
     for (const c of running()) this.stopMeterLoop(c);
+    this.stopAlignedValues();
+    let alignedAt = this.nextAlignedTime();
     try {
       for (let left = minutes; left > 0 && running().length > 0; left -= intervalMinutes) {
         let hours = Math.min(left, intervalMinutes) / 60;
         while (hours > 1e-9) {
-          const charged = this.deliverEnergy(running(), hours);
+          const untilAligned = (alignedAt - this.now().getTime()) / 3_600_000;
+          const charged = this.deliverEnergy(running(), Math.min(hours, Math.max(0, untilAligned)));
           this.clockOffsetMs += charged * 3_600_000;
           hours -= charged;
           for (const c of running()) await this.suspendIfFull(c); // reported at the moment the car became full
+          while (this.now().getTime() + 1 >= alignedAt) { // the clock has whole milliseconds
+            await this.sendAlignedValues(alignedAt);
+            alignedAt = this.nextAlignedTime(alignedAt);
+          }
         }
         for (const c of running()) await this.sendPeriodicMeterValues(c);
       }
     } finally {
-      if (this.powered && !this.isShuttingDown) for (const c of running()) this.startMeterLoop(c);
+      if (this.powered && !this.isShuttingDown) {
+        for (const c of running()) this.startMeterLoop(c);
+        this.scheduleAlignedValues();
+      }
     }
   }
 
@@ -738,7 +765,7 @@ export class OcppClient {
     return csv.split(',').map(m => m.trim()).filter(Boolean);
   }
 
-  private meterValuesPayload(c: Connector, transactionId: number | null, context: string): OcppPayload {
+  private meterValuesPayload(c: Connector, transactionId: number | null, context: string, at = this.now()): OcppPayload {
     const active = this.activePower(c);
     const installed = this.installedPhases(c.id);
     const offered = c.state === ConnectorState.SuspendedEVSE
@@ -764,7 +791,8 @@ export class OcppClient {
       SoC: soc === undefined ? [] : [{ value: String(Math.round(soc)), location: 'EV', unit: 'Percent' }],
       Temperature: [{ value: round(c.temperature), location: 'Body', unit: 'Celsius' }],
     };
-    const wanted = this.parseMeasurands(this.getConfigurationValue('MeterValuesSampledData') ?? '') as Measurand[];
+    const key = context === 'Sample.Clock' ? 'MeterValuesAlignedData' : 'MeterValuesSampledData';
+    const wanted = this.parseMeasurands(this.getConfigurationValue(key) ?? '') as Measurand[];
     const build = (names: Measurand[]) =>
       names.flatMap(measurand => samples[measurand].map(sample => ({ ...sample, context, measurand })));
     const sampledValue = build(wanted);
@@ -772,7 +800,7 @@ export class OcppClient {
       connectorId: c.id,
       ...(transactionId != null ? { transactionId } : {}),
       meterValue: [{
-        timestamp: this.now().toISOString(),
+        timestamp: at.toISOString(),
         // OCPP requires at least one sample
         sampledValue: sampledValue.length > 0 ? sampledValue : build(['Energy.Active.Import.Register']),
       }],
@@ -784,6 +812,36 @@ export class OcppClient {
     // An empty MeterValuesSampledData switches periodic samples off
     if (this.parseMeasurands(this.getConfigurationValue('MeterValuesSampledData') ?? '').length === 0) return;
     await this.sendTransactionMessage('MeterValues', this.meterValuesPayload(c, c.transactionId, 'Sample.Periodic'));
+  }
+
+  /** The next multiple of ClockAlignedDataInterval since midnight UTC; Infinity when switched off. */
+  private nextAlignedTime(after = this.now().getTime()): number {
+    const interval = this.configuredNumber('ClockAlignedDataInterval', 0) * 1000;
+    return interval > 0 ? (Math.floor(after / interval) + 1) * interval : Infinity;
+  }
+
+  private scheduleAlignedValues(): void {
+    this.stopAlignedValues();
+    const at = this.nextAlignedTime();
+    if (!this.meterAuto || at === Infinity) return;
+    this.alignedTimer = setTimeout(() => {
+      void this.sendAlignedValues(at);
+      this.scheduleAlignedValues();
+    }, Math.max(1, at - this.now().getTime()));
+  }
+
+  private stopAlignedValues(): void {
+    if (this.alignedTimer) { clearTimeout(this.alignedTimer); this.alignedTimer = null; }
+  }
+
+  /** Unlike the periodic samples, these are sent for connectors without a transaction too. */
+  private async sendAlignedValues(at: number): Promise<void> {
+    if (this.parseMeasurands(this.getConfigurationValue('MeterValuesAlignedData') ?? '').length === 0) return;
+    for (const c of this.connectors.values()) {
+      const payload = this.meterValuesPayload(c, c.transactionId, 'Sample.Clock', new Date(at));
+      if (c.transactionId != null) await this.sendTransactionMessage('MeterValues', payload);
+      else if (this.connected) await this.safeCall('MeterValues', payload);
+    }
   }
 
   /* ===========================
@@ -891,10 +949,13 @@ export class OcppClient {
     else this.authorizationCache.delete(idTag);
   }
 
+  private isKnownIdTag(idTag: string): boolean {
+    return (this.authorizationCache.get(idTag) ?? 0) > this.now().getTime();
+  }
+
   private canStartOffline(idTag: string): boolean {
     if (!this.powered || this.isShuttingDown || this.isBootRefused()) return false;
-    const known = (this.authorizationCache.get(idTag) ?? 0) > this.now().getTime();
-    return (known && this.getConfigurationValue('LocalAuthorizeOffline') !== 'false')
+    return (this.isKnownIdTag(idTag) && this.getConfigurationValue('LocalAuthorizeOffline') !== 'false')
       || this.getConfigurationValue('AllowOfflineTxForUnknownId') === 'true';
   }
 
@@ -951,6 +1012,7 @@ export class OcppClient {
         this.log.info('✅ WS open');
         this.isReconnecting = false;
         this.reconnectAttempts = 0;
+        this.startPinging();
         void this.boot(ws);
       })
       .on('message', raw => {
@@ -1050,6 +1112,7 @@ export class OcppClient {
     for (const c of this.connectors.values()) {
       if (c.transactionId != null) this.startMeterLoop(c);
     }
+    this.scheduleAlignedValues();
     await this.deliverTransactionMessages();
     this.reportedStationStatus = null;
     await this.syncStationStatus();
@@ -1110,6 +1173,7 @@ export class OcppClient {
     this.shouldReconnect = false;
     this.connected = false;
     for (const finish of [...this.pauses]) finish(false);
+    for (const c of this.connectors.values()) c.endCarWait?.(false);
     this.stopTimers();
     this.rejectAllPendingRequests('Client shutting down');
 
@@ -1235,8 +1299,10 @@ export class OcppClient {
 
   /** Ends transactions on the spot, to be reported once we are accepted again, and sets the states after restart. */
   private cutOffTransactions(reason: StopTransactionReason, statesBefore: Map<number, ConnectorState>): void {
+    this.stopAlignedValues();
     for (const c of this.connectors.values()) {
       this.stopMeterLoop(c);
+      c.endCarWait?.(false);
       if (c.transactionId != null) {
         void this.sendTransactionMessage('StopTransaction', {
           timestamp: this.now().toISOString(),
@@ -1537,13 +1603,39 @@ export class OcppClient {
     }
 
     await this.whileStarting(c, async () => {
-      if (await this.authorize(payload.idTag) !== 'Accepted') {
+      if (!await this.authorizeRemote(payload.idTag)) {
         reply('Rejected');
         return;
       }
       reply('Accepted');
+      if (!await this.waitForCar(c)) return;
       await this.beginTransaction(c, payload.idTag);
     });
+  }
+
+  private async authorizeRemote(idTag: string): Promise<boolean> {
+    return this.getConfigurationValue('AuthorizeRemoteTxRequests') === 'false' || await this.authorize(idTag) === 'Accepted';
+  }
+
+  /** Resolves to false if no car was plugged in within ConnectionTimeOut (0 waits forever), or the wait was cut short. */
+  private async waitForCar(c: Connector): Promise<boolean> {
+    if (!this.requirePlugIn || c.ev) return true;
+    await this.setConnectorStatus(c.id, ConnectorState.Preparing);
+
+    const seconds = this.configuredNumber('ConnectionTimeOut', 0);
+    let timer: NodeJS.Timeout | undefined;
+    const arrived = c.ev !== undefined || await new Promise<boolean>(resolve => {
+      c.endCarWait = resolve;
+      if (seconds > 0) timer = setTimeout(() => resolve(false), seconds * 1000);
+    });
+    clearTimeout(timer);
+    c.endCarWait = undefined;
+
+    if (!arrived && c.state === ConnectorState.Preparing && !this.isShuttingDown) {
+      const state = c.reservationId != null ? ConnectorState.Reserved : this.restingState(c);
+      await this.setConnectorStatus(c.id, state);
+    }
+    return arrived;
   }
 
   private isBusy(c: Connector): boolean {
@@ -1741,6 +1833,9 @@ export class OcppClient {
         this.meterPeriod = seconds * 1000;
       }
     }
+
+    if (key === 'ClockAlignedDataInterval' && this.connected) this.scheduleAlignedValues();
+    if (key === 'WebSocketPingInterval' && this.connected) this.startPinging();
   }
 
   private handleChangeAvailability(uniqueId: string, payload: { connectorId: number; type: 'Operative' | 'Inoperative' }) {
@@ -1892,10 +1987,22 @@ export class OcppClient {
     this.clearBootTimer();
     if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+  }
+
+  private startPinging() {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    const seconds = this.configuredNumber('WebSocketPingInterval', 0);
+    if (seconds === 0) return;
+    this.pingTimer = setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.ping();
+    }, seconds * 1000);
   }
 
   private stopTimers() {
     this.stopConnectionTimers();
+    this.stopAlignedValues();
     for (const c of this.connectors.values()) this.stopMeterLoop(c);
   }
 
@@ -1916,7 +2023,13 @@ export class OcppClient {
     if (!this.canStartWithIdTag(c, idTag)) return { ok: false, reason: 'reservation_conflict' };
 
     return this.whileStarting<LocalStartResult>(c, async () => {
-      if (this.connected && await this.authorize(idTag) !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
+      const preAuthorized = this.getConfigurationValue('LocalPreAuthorize') === 'true' && this.isKnownIdTag(idTag);
+      if (this.connected && !preAuthorized && await this.authorize(idTag) !== 'Accepted') {
+        return { ok: false, reason: 'authorize_rejected' };
+      }
+      if (!await this.waitForCar(c)) {
+        return { ok: false, reason: this.isOutOfOrder(c) ? 'connector_unavailable' : 'connection_timeout' };
+      }
       if (!await this.beginTransaction(c, idTag)) return { ok: false, reason: 'authorize_rejected' };
       return { ok: true, transactionId: c.transactionId };
     });
@@ -1938,6 +2051,7 @@ export class OcppClient {
     if (!keepsTransaction && c.transactionId != null) {
       await this.doStopConnector(c, 'Remote');
     }
+    if (state !== ConnectorState.Preparing) c.endCarWait?.(false);
     c.state = state;
     this.stationState = this.deriveStationState();
     await this.safeCall('StatusNotification', this.statusPayload(connectorId, state, c.errorCode));
@@ -1955,6 +2069,7 @@ export class OcppClient {
     const c = this.connectors.get(connectorId);
     if (!c) return false;
 
+    if (errorCode !== ChargePointErrorCode.NoError) c.endCarWait?.(false);
     c.errorCode = errorCode;
 
     if (errorCode !== ChargePointErrorCode.NoError) {
@@ -2007,6 +2122,7 @@ export class OcppClient {
     this.statesBeforeStationFault ??= this.connectorStates();
     this.stationState = ConnectorState.Faulted;
     this.reportedStationStatus = ConnectorState.Faulted;
+    for (const c of connectors) c.endCarWait?.(false);
     await this.notifyError({ id: 0, state: ConnectorState.Faulted }, options);
     for (const c of connectors) {
       if (c.transactionId != null) await this.doStopConnector(c, options.reason ?? 'Other', true);
@@ -2299,18 +2415,21 @@ export class OcppClient {
     }
     const cfg = this.configuration.get(key);
     if (!cfg) {
-      return { status: 'Rejected' as const };
+      return { status: 'NotSupported' as const };
     }
 
     if (cfg.readonly) {
       return { status: 'Rejected' as const };
     }
 
-    if (key === 'MeterValuesSampledData' && !this.areMeasurandsSupported(value)) {
+    const invalid = (NUMERIC_KEYS.includes(key) && !(value.trim() !== '' && Number(value) >= 0 && Number.isFinite(Number(value))))
+      || (BOOLEAN_KEYS.includes(key) && !['true', 'false'].includes(value.toLowerCase()))
+      || (['MeterValuesSampledData', 'MeterValuesAlignedData'].includes(key) && !this.areMeasurandsSupported(value));
+    if (invalid) {
       return { status: 'Rejected' as const };
     }
 
-    cfg.value = value;
+    cfg.value = BOOLEAN_KEYS.includes(key) ? value.toLowerCase() : value;
     this.applyConfiguration(key, cfg.value);
     return { status: 'Accepted' as const };
   }
@@ -2366,7 +2485,7 @@ export class OcppClient {
     }
 
     return this.whileStarting(c, async () => {
-      if (await this.authorize(payload.idTag) !== 'Accepted') {
+      if (!await this.authorizeRemote(payload.idTag) || !await this.waitForCar(c)) {
         return { status: 'Rejected' as const };
       }
       const started = await this.beginTransaction(c, payload.idTag);

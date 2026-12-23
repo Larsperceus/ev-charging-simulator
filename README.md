@@ -49,6 +49,7 @@ type ChargerProperties = {
   boot?: Partial<BootOptions>;
   brand?: string;           // brand profile name for vendor-specific behaviour
   meter?: MeterOptions;     // see "Predictable metering"
+  requirePlugIn?: boolean;  // a start waits for plugIn(), see "Starting without a car"
 };
 
 type ChargerOptions = {
@@ -139,7 +140,7 @@ Simulates a local (RFID/button) start: sends `Authorize`, then `StartTransaction
 ```typescript
 type LocalStartResult =
   | { ok: true; transactionId: number | null }
-  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' | 'connector_unavailable' };
+  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' | 'connector_unavailable' | 'connection_timeout' };
 ```
 
 ```typescript
@@ -315,6 +316,39 @@ curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: applic
 ```
 
 Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
+
+### Starting without a car
+
+By default charging begins as soon as a transaction is started. With `requirePlugIn: true` a start waits for a car, for up to `ConnectionTimeOut` seconds (`0` waits forever):
+
+```typescript
+const charger = new Charger({ evseId: 'EV-001', requirePlugIn: true });
+await charger.connect();
+
+// The CSMS sends RemoteStartTransaction, which is accepted
+await charger.waitForStatus('Preparing');
+await charger.plugIn();                     // now StartTransaction is sent
+// or do nothing: after ConnectionTimeOut the connector becomes Available again, without a transaction
+```
+
+`localStart()` waits as well, and returns `connection_timeout` if no car arrives. So call `plugIn()` first, or do not await it.
+
+### Settings the CSMS can change
+
+These keys affect the behaviour when changed with `ChangeConfiguration`. Impossible values are answered with `Rejected`, unknown keys with `NotSupported`.
+
+| Key | Default | Effect |
+|---|---|---|
+| `HeartbeatInterval` | `30` | Seconds between heartbeats |
+| `MeterValueSampleInterval`, `MeterValuesSampledData` | `5`, energy | Periodic values during a transaction |
+| `ClockAlignedDataInterval`, `MeterValuesAlignedData` | `0` (off), energy | Values at fixed clock times, e.g. `900` for every quarter of an hour; also without a transaction, and during `fastForward()` |
+| `ConnectionTimeOut` | `60` | How long a start waits for a car, with `requirePlugIn` |
+| `AuthorizeRemoteTxRequests` | `true` | Send `Authorize` on a remote start |
+| `LocalPreAuthorize` | `false` | Start without `Authorize` for an idTag that was accepted before |
+| `LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId` | `true`, `false` | See [Working offline](#working-offline) |
+| `TransactionMessageAttempts`, `TransactionMessageRetryInterval` | `3`, `30` | See [Working offline](#working-offline) |
+| `StopTransactionOnEVSideDisconnect`, `StopTransactionOnInvalidId` | `true` | Stop or suspend the transaction |
+| `WebSocketPingInterval` | `30` | Seconds between WebSocket pings, `0` is off |
 
 ### Power per connector
 

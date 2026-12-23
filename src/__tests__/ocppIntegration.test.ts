@@ -202,7 +202,7 @@ describe('OCPP integration', () => {
 
     await client.setConnectorError(1, 'OverCurrentFailure');
     const stopTx = await waitFor(() => received.find(msg => msg[0] === 2 && msg[2] === 'StopTransaction'));
-    expect(stopTx[3].reason).toBe('Error');
+    expect(stopTx[3].reason).toBe('Other');
 
     await client.setConnectorError(1, 'NoError');
     const statusAvailable = await waitFor(() => received.find(msg => msg[0] === 2 && msg[2] === 'StatusNotification' && msg[3]?.status === 'Available'));

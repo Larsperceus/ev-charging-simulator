@@ -1,10 +1,16 @@
 import { loadBrandProfiles, selectBrandProfile, type BrandProfile, type BrandProfilesConfig } from './brandProfiles.js';
 import { loadEvseConfig, normalizeEvseConfigObject, type EvseConfigEntry } from './evseConfig.js';
-import { type BootOptions, OcppClient, type ConnectorState, type LocalStartResult, type LocalStopResult } from './ocppClient.js';
+import {
+  type BootOptions, OcppClient, type CallOverride, type ConnectorState, type LocalStartResult,
+  type LocalStopResult, type MeterOptions,
+} from './ocppClient.js';
+import type { MessageFilter, WaitOptions } from './messageLog.js';
+import type { ChargerSimulator } from './simulation.js';
+import type { TrafficEvent } from './trafficBus.js';
 
 const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
 
-export type ChargerProperties = EvseConfigEntry & { evseId: string };
+export type ChargerProperties = EvseConfigEntry & { evseId: string; meter?: MeterOptions };
 
 export type ChargerOptions = {
   csmsUrl?: string;
@@ -81,6 +87,10 @@ export class Charger {
       this.client.setPower(properties.power.amps, properties.power.volts);
     }
 
+    if (properties.meter) {
+      this.client.configureMeter(properties.meter);
+    }
+
     if (typeof options.chargerPassword === 'string' && options.chargerPassword.length > 0) {
       this.client.setChargerPassword(options.chargerPassword);
     }
@@ -126,8 +136,67 @@ export class Charger {
     return this.client.stopConnector(connectorId);
   }
 
-  public async setStatus(status: ConnectorState, connectorId = 1): Promise<void> {
-    await this.client.setConnectorStatus(connectorId, status);
+  public async setStatus(status: `${ConnectorState}`, connectorId = 1): Promise<void> {
+    await this.client.setConnectorStatus(connectorId, status as ConnectorState);
+  }
+
+  /** Power loss, overheating, faults and other incidents. */
+  public get simulate(): ChargerSimulator {
+    return this.client.simulate;
+  }
+
+  /** Overrides how the charger answers a CSMS request. Returns a function that undoes it. */
+  public onCall(action: string, override: CallOverride): () => void {
+    return this.client.onCall(action, override);
+  }
+
+  public sendRaw(text: string): void {
+    this.client.sendRaw(text);
+  }
+
+  public messages(filter: MessageFilter = {}): TrafficEvent[] {
+    return this.client.messages.find(filter);
+  }
+
+  public clearMessages(): void {
+    this.client.messages.clear();
+  }
+
+  /** Waits for a request from the CSMS and returns it. Also matches one that already arrived. */
+  public waitForCall(action: string, options: WaitOptions & Pick<MessageFilter, 'where'> = {}): Promise<TrafficEvent> {
+    return this.client.messages.waitFor({ action, dir: 'recv', where: options.where }, options);
+  }
+
+  /** Waits for any message, in either direction. */
+  public waitForMessage(filter: MessageFilter, options: WaitOptions = {}): Promise<TrafficEvent> {
+    return this.client.messages.waitFor(filter, options);
+  }
+
+  public waitForStatus(status: `${ConnectorState}`, options: WaitOptions & { connectorId?: number } = {}): Promise<void> {
+    return this.client.waitForStatus(status, options.connectorId, options);
+  }
+
+  /** Meter reading in Wh. */
+  public getMeterValue(connectorId = 1): number {
+    return this.client.getMeterValue(connectorId);
+  }
+
+  public setMeterValue(wh: number, connectorId = 1): void {
+    this.client.setMeterValue(wh, connectorId);
+  }
+
+  public setSoC(percent: number, connectorId = 1): void {
+    this.client.setSoC(percent, connectorId);
+  }
+
+  /** Sets the charger's own clock, used for transaction and meter timestamps. */
+  public setClock(date: Date): void {
+    this.client.setClock(date);
+  }
+
+  /** Charges for the given time without waiting, sending MeterValues per interval (default 15 minutes). */
+  public fastForward(minutes: number, options: { connectorId?: number; intervalMinutes?: number } = {}): Promise<void> {
+    return this.client.fastForward(minutes, options);
   }
 
   public getClient(): OcppClient {

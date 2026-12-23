@@ -48,6 +48,7 @@ type ChargerProperties = {
   power?: { amps: number; volts: number };
   boot?: Partial<BootOptions>;
   brand?: string;           // brand profile name for vendor-specific behaviour
+  meter?: MeterOptions;     // see "Predictable metering"
 };
 
 type ChargerOptions = {
@@ -107,18 +108,21 @@ Returns the current station-level connector state.
 
 ```typescript
 enum ConnectorState {
-  Unavailable = 'Unavailable',
-  Available   = 'Available',
-  Preparing   = 'Preparing',
-  Charging    = 'Charging',
-  Finishing   = 'Finishing',
-  Faulted     = 'Faulted',
+  Unavailable   = 'Unavailable',
+  Available     = 'Available',
+  Preparing     = 'Preparing',
+  Charging      = 'Charging',
+  SuspendedEV   = 'SuspendedEV',
+  SuspendedEVSE = 'SuspendedEVSE',
+  Finishing     = 'Finishing',
+  Reserved      = 'Reserved',
+  Faulted       = 'Faulted',
 }
 ```
 
 #### `setStatus(status: ConnectorState, connectorId?: number): Promise<void>`
 
-Sends a `StatusNotification` to the CSMS and updates the internal state. `connectorId` defaults to `1`. If the connector has an active transaction and the new state is not `Charging`, the transaction is stopped first.
+Sends a `StatusNotification` to the CSMS and updates the internal state. `connectorId` defaults to `1`. If the connector has an active transaction and the new state is not `Charging`, `SuspendedEV` or `SuspendedEVSE`, the transaction is stopped first.
 
 ```typescript
 await charger.setStatus(ConnectorState.Available);
@@ -135,7 +139,7 @@ Simulates a local (RFID/button) start: sends `Authorize`, then `StartTransaction
 ```typescript
 type LocalStartResult =
   | { ok: true; transactionId: number | null }
-  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' };
+  | { ok: false; reason: 'not_connected' | 'connector_not_found' | 'already_charging' | 'reservation_conflict' | 'authorize_rejected' | 'connector_unavailable' };
 ```
 
 ```typescript
@@ -263,6 +267,86 @@ type TrafficEvent = {
   payload: Record<string, unknown>;
 };
 ```
+
+---
+
+## Testing a CSMS
+
+### Waiting and asserting
+
+```typescript
+await page.getByRole('button', { name: 'Start' }).click();
+const call = await charger.waitForCall('RemoteStartTransaction', { timeout: 10_000 });
+expect(call.payload.idTag).toBe('RFID-001');
+
+await charger.waitForStatus('Charging', { connectorId: 1 });
+expect(charger.messages({ action: 'StartTransaction', dir: 'send' })).toHaveLength(1);
+```
+
+`waitForCall()` and `waitForMessage()` also match messages that already arrived, and hand out each message once: waiting twice waits for two messages. Use `clearMessages()` for a clean slate. On a timeout the error lists the messages that were exchanged.
+
+### Incidents
+
+```typescript
+await charger.simulate.powerLoss({ forMs: 10_000 });          // reports StopTransaction (PowerLoss) after booting
+await charger.simulate.networkLoss({ forMs: 10_000 });        // charging continues
+await charger.simulate.overheating();                         // HighTemperature, Faulted, transaction ends
+await charger.simulate.overheating({ reduceToAmps: 6 });      // HighTemperature, keeps charging slower
+await charger.simulate.fault('GroundFailure', { connectorId: 2, info: 'RCD tripped', recoverAfterMs: 5_000 });
+await charger.simulate.emergencyStop();
+await charger.simulate.clearFault();
+await charger.simulate.evPauses();                            // SuspendedEV
+await charger.simulate.evResumes();
+await charger.simulate.evDisconnects();                       // StopTransaction (EVDisconnected)
+```
+
+`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. A transaction stopped while offline, and meter values from that period, are not sent afterwards; the meter reading itself does keep running during a network loss. `fault()` accepts every OCPP 1.6 error code.
+
+The standalone server offers the same scenarios:
+
+```bash
+curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: application/json' -d '{"forMs": 10000}'
+```
+
+Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`.
+
+### Misbehaving chargers
+
+```typescript
+charger.onCall('RemoteStartTransaction', () => ({ status: 'Rejected' })); // own response
+charger.onCall('Reset', { delayMs: 20_000 });                             // late, then normal handling
+charger.onCall('UnlockConnector', { noReply: true });
+charger.onCall('GetConfiguration', { error: { code: 'InternalError' } });
+charger.sendRaw('[2,"x"');                                                // malformed frame
+```
+
+`onCall()` returns a function that restores the normal behaviour. An overridden response replaces the normal handling, so rejecting a remote start does not start anything. It also works for actions the simulator does not support itself.
+
+### Predictable metering
+
+```typescript
+const charger = new Charger({
+  evseId: 'BILLING-001',
+  power: { amps: 16, volts: 230 },
+  meter: { startWh: 0, auto: false, measurands: ['Energy.Active.Import.Register', 'Power.Active.Import', 'SoC'] },
+});
+await charger.connect();
+
+charger.setClock(new Date('2026-01-01T20:00:00Z'));
+charger.setSoC(40);
+await charger.localStart();
+await charger.fastForward(240);   // 4 hours, MeterValues every 15 minutes
+await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
+```
+
+| `meter` option | Default | Description |
+|---|---|---|
+| `startWh` | random 1000-1500 | Meter reading at the start |
+| `variation` | `0.1` | Random spread on consumption; `0` is exact |
+| `auto` | `true` | `false` stops the periodic growth and `MeterValues` |
+| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Current.Import`, `Voltage`, `SoC` |
+
+`setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 
 ---
 

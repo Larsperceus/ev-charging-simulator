@@ -97,7 +97,7 @@ describe('OcppClient state transitions', () => {
     expect(res.data).toBe('hello');
   });
 
-  it('faults connector and stops transaction with Error reason', async () => {
+  it('faults connector and stops transaction with reason Other', async () => {
     const client = createClient() as any;
     let stopReason: string | undefined;
 
@@ -113,7 +113,7 @@ describe('OcppClient state transitions', () => {
     const state = client.getStateAll()[0];
     expect(state.state).toBe('Faulted');
     expect(state.errorCode).toBe('OverCurrentFailure');
-    expect(stopReason).toBe('Error');
+    expect(stopReason).toBe('Other');
   });
 
   it('clears fault back to Available', async () => {

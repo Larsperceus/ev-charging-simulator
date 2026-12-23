@@ -448,6 +448,50 @@ export const openApiSpec = {
         },
       },
     },
+    '/control/simulate/{scenario}': {
+      post: {
+        tags: ['Control'],
+        summary: 'Simulate a real-world incident',
+        description: 'Returns 200 when the scenario completed, or 202 when it is still running (e.g. during an outage).',
+        operationId: 'controlSimulate',
+        parameters: [{
+          name: 'scenario',
+          in: 'path',
+          required: true,
+          schema: {
+            type: 'string',
+            enum: ['power-loss', 'network-loss', 'overheating', 'fault', 'emergency-stop', 'clear-fault', 'ev-disconnect', 'ev-pause', 'ev-resume'],
+          },
+        }],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  evseId: { type: 'string' },
+                  connectorId: { type: 'integer', minimum: 1, default: 1 },
+                  forMs: { type: 'integer', minimum: 0, default: 5000, description: 'Outage duration (power-loss, network-loss)' },
+                  errorCode: { type: 'string', description: 'OCPP 1.6 error code (required for fault)', example: 'GroundFailure' },
+                  info: { type: 'string' },
+                  vendorErrorCode: { type: 'string' },
+                  reduceToAmps: { type: 'number', description: 'Overheating: keep charging at this current instead of faulting' },
+                  recoverAfterMs: { type: 'integer', minimum: 0, description: 'Clear the fault automatically after this time' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { $ref: '#/components/responses/Ok' },
+          '202': { description: 'Scenario started and still running' },
+          '400': { $ref: '#/components/responses/Error' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '422': { description: 'Not possible in the current state, e.g. no active transaction' },
+        },
+      },
+    },
     '/control/emergency-stop': {
       post: {
         tags: ['Control'],
@@ -1326,7 +1370,7 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
       },
       ConnectorState: {
         type: 'string',
-        enum: ['Available', 'Unavailable', 'Faulted', 'Preparing', 'Charging', 'Finishing', 'SuspendedEV', 'SuspendedEVSE'],
+        enum: ['Available', 'Unavailable', 'Faulted', 'Preparing', 'Charging', 'Finishing', 'SuspendedEV', 'SuspendedEVSE', 'Reserved'],
       },
       ConnectorStatus: {
         type: 'object',

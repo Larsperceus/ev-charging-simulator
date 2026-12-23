@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `charger.simulate`: power loss, network loss, overheating (fault or derating), every OCPP error code, emergency stop, and the EV pausing, resuming or disconnecting. Also available as `POST /control/simulate/{scenario}`.
+- `waitForCall()`, `waitForMessage()`, `waitForStatus()`, `messages()` and `clearMessages()`.
+- `onCall()` to reject, delay, ignore or fail CSMS requests, and `sendRaw()` for malformed frames.
+- Predictable metering: `meter` options, `setMeterValue()`, `setSoC()`, `setClock()` and `fastForward()`. `MeterValuesSampledData` now determines the measurands sent.
+- `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
+
 ### Fixed
+- A reserved connector reports `Reserved` instead of `Unavailable`, and `StartTransaction` includes the `reservationId`. `ReserveNow` answers `Faulted` or `Unavailable` when applicable.
+- A fault stops the transaction with reason `Other`; `Error` is not a valid OCPP 1.6 reason.
+- A transaction whose `StartTransaction` response does not accept the idTag is stopped (`DeAuthorized`), or suspended when `StopTransactionOnInvalidId` is `false`.
+- Faulted and unavailable connectors can no longer be started.
 - `connect()` and `reconnect()` now wait for the CSMS to accept the `BootNotification`, and reject on connection or boot failure. Previously they resolved immediately.
 - `BootNotification` status is respected: the charger is only connected after `Accepted`, and retries after the returned interval on `Pending` or `Rejected`.
 - A CSMS error on `StartTransaction` (after a remote start) or `FirmwareStatusNotification` no longer crashes the process. A connector whose `StartTransaction` fails returns to `Available`.

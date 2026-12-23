@@ -45,7 +45,7 @@ type ChargerProperties = {
   evseId: string;           // required, unique identifier sent in BootNotification
   csmsUrl?: string;         // OCPP WebSocket endpoint (falls back to options.csmsUrl, then CSMS_URL env, then ws://localhost:9000/ocpp1.6)
   connectors?: number;      // number of connectors (default: 1)
-  power?: { amps: number; volts: number };
+  power?: { amps: number; volts: number; phases?: 1 | 3 }; // per phase (default: 16 A, 230 V, 1 phase)
   boot?: Partial<BootOptions>;
   brand?: string;           // brand profile name for vendor-specific behaviour
   meter?: MeterOptions;     // see "Predictable metering"
@@ -161,11 +161,11 @@ type LocalStopResult =
   | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' };
 ```
 
-#### `getPower(): { amps: number; volts: number; watts: number }`
+#### `getPower(): { amps: number; volts: number; phases: 1 | 3; watts: number }`
 
-Returns the current power model. Watts is derived (`amps * volts`).
+Returns the power the charger offers. Watts is derived (`amps * volts * phases`).
 
-#### `setPower(amps?: number, volts?: number): void`
+#### `setPower(amps?: number, volts?: number, phases?: 1 | 3): void`
 
 Updates the power model used for meter value calculations. Pass only the fields you want to change.
 
@@ -181,7 +181,7 @@ type ChargerSnapshot = {
   connected: boolean;
   state: ConnectorState;
   firmwareVersion: string;
-  power: { amps: number; volts: number; watts: number };
+  power: { amps: number; volts: number; phases: 1 | 3; watts: number };
 };
 ```
 
@@ -298,6 +298,8 @@ await charger.simulate.clearFault();
 await charger.simulate.evPauses();                            // SuspendedEV
 await charger.simulate.evResumes();
 await charger.simulate.evDisconnects();                       // StopTransaction (EVDisconnected)
+await charger.simulate.phaseLoss('L2');                       // three-phase: UnderVoltage, continues on L1 and L3
+await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
 ```
 
 `powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. A transaction stopped while offline, and meter values from that period, are not sent afterwards; the meter reading itself does keep running during a network loss. `fault()` accepts every OCPP 1.6 error code.
@@ -308,7 +310,33 @@ The standalone server offers the same scenarios:
 curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: application/json' -d '{"forMs": 10000}'
 ```
 
-Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`.
+Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
+
+### Cars with a battery
+
+```typescript
+const charger = new Charger({
+  evseId: 'EV-001',
+  power: { amps: 16, volts: 230, phases: 3 },   // 11 kW
+  meter: { auto: false, measurands: ['Energy.Active.Import.Register', 'Power.Active.Import', 'SoC'] },
+});
+await charger.connect();
+
+await charger.plugIn({ batteryKwh: 60, soc: 20, targetSoc: 80, maxKw: 11 });   // Preparing
+await charger.localStart();                                                    // Charging
+await charger.fastForward(120);
+charger.getSoC();                   // 56.7
+await charger.fastForward(120);     // SuspendedEV as soon as 80% is reached
+await charger.stopConnector();      // Finishing, because the car is still plugged in
+await charger.unplug();             // Available
+```
+
+- The SoC follows from the delivered energy. Above 80% the car accepts less and less power, down to 10% of `maxKw` at 100%.
+- The lowest of charger and car determines the power. A car with `phases: 1` only uses L1.
+- `unplug()` during a transaction ends it with reason `EVDisconnected`.
+- Without `plugIn()` the connector always draws the full power and there is no SoC, as on most AC chargers.
+
+The standalone server has `POST /control/plug-in` and `POST /control/unplug`.
 
 ### Misbehaving chargers
 
@@ -344,7 +372,9 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 | `startWh` | random 1000-1500 | Meter reading at the start |
 | `variation` | `0.1` | Random spread on consumption; `0` is exact |
 | `auto` | `true` | `false` stops the periodic growth and `MeterValues` |
-| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Current.Import`, `Voltage`, `SoC` |
+| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature` |
+
+On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
 
 `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 

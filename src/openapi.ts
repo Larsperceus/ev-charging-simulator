@@ -448,6 +448,51 @@ export const openApiSpec = {
         },
       },
     },
+    '/control/plug-in': {
+      post: {
+        tags: ['Control'],
+        summary: 'Plug in a car with a battery',
+        operationId: 'controlPlugIn',
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  evseId: { type: 'string' },
+                  connectorId: { type: 'integer', minimum: 1, default: 1 },
+                  batteryKwh: { type: 'number', default: 60 },
+                  soc: { type: 'number', minimum: 0, maximum: 100, default: 20 },
+                  targetSoc: { type: 'number', minimum: 0, maximum: 100, default: 100 },
+                  maxKw: { type: 'number', default: 11 },
+                  phases: { type: 'integer', enum: [1, 3], default: 3 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { $ref: '#/components/responses/Ok' },
+          '400': { $ref: '#/components/responses/Error' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '422': { description: 'Unknown connector, or a car is already plugged in' },
+        },
+      },
+    },
+    '/control/unplug': {
+      post: {
+        tags: ['Control'],
+        summary: 'Unplug the car, ending a running transaction with EVDisconnected',
+        operationId: 'controlUnplug',
+        requestBody: { $ref: '#/components/requestBodies/EvseOnlyBody' },
+        responses: {
+          '200': { $ref: '#/components/responses/Ok' },
+          '404': { $ref: '#/components/responses/NotFound' },
+          '422': { description: 'Unknown connector' },
+        },
+      },
+    },
     '/control/simulate/{scenario}': {
       post: {
         tags: ['Control'],
@@ -460,7 +505,7 @@ export const openApiSpec = {
           required: true,
           schema: {
             type: 'string',
-            enum: ['power-loss', 'network-loss', 'overheating', 'fault', 'emergency-stop', 'clear-fault', 'ev-disconnect', 'ev-pause', 'ev-resume'],
+            enum: ['power-loss', 'network-loss', 'overheating', 'fault', 'emergency-stop', 'clear-fault', 'ev-disconnect', 'ev-pause', 'ev-resume', 'phase-loss'],
           },
         }],
         requestBody: {
@@ -477,6 +522,9 @@ export const openApiSpec = {
                   info: { type: 'string' },
                   vendorErrorCode: { type: 'string' },
                   reduceToAmps: { type: 'number', description: 'Overheating: keep charging at this current instead of faulting' },
+                  temperature: { type: 'number', default: 90, description: 'Overheating: peak temperature in Celsius' },
+                  rampMs: { type: 'integer', minimum: 0, default: 0, description: 'Overheating: time to reach that temperature' },
+                  phase: { type: 'string', enum: ['L1', 'L2', 'L3'], description: 'Required for phase-loss' },
                   recoverAfterMs: { type: 'integer', minimum: 0, description: 'Clear the fault automatically after this time' },
                 },
               },
@@ -1034,6 +1082,7 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
                 evseId: { type: 'string' },
                 amps: { type: 'number', minimum: 0, default: 16 },
                 volts: { type: 'number', minimum: 0, default: 230 },
+                phases: { type: 'integer', enum: [1, 3], default: 1 },
               },
             },
           },

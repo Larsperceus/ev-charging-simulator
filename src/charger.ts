@@ -5,6 +5,7 @@ import {
   type LocalStopResult, type MeterOptions,
 } from './ocppClient.js';
 import type { MessageFilter, WaitOptions } from './messageLog.js';
+import type { EvOptions } from './ev.js';
 import type { ChargerSimulator } from './simulation.js';
 import type { TrafficEvent } from './trafficBus.js';
 
@@ -37,7 +38,7 @@ export type ChargerSnapshot = {
   connected: boolean;
   state: ConnectorState;
   firmwareVersion: string;
-  power: { amps: number; volts: number; watts: number };
+  power: { amps: number; volts: number; phases: 1 | 3; watts: number };
 };
 
 function resolveBootOptions(evseId: string, source?: Partial<BootOptions>, overrides?: Partial<BootOptions>): BootOptions {
@@ -84,7 +85,7 @@ export class Charger {
     );
 
     if (properties.power) {
-      this.client.setPower(properties.power.amps, properties.power.volts);
+      this.client.setPower(properties.power.amps, properties.power.volts, properties.power.phases);
     }
 
     if (properties.meter) {
@@ -124,8 +125,9 @@ export class Charger {
     return this.client.getPower();
   }
 
-  public setPower(amps?: number, volts?: number): void {
-    this.client.setPower(amps, volts);
+  /** Amps and volts are per phase. */
+  public setPower(amps?: number, volts?: number, phases?: 1 | 3): void {
+    this.client.setPower(amps, volts, phases);
   }
 
   public async localStart(connectorId = 1, idTag = 'LOCALTAG'): Promise<LocalStartResult> {
@@ -143,6 +145,15 @@ export class Charger {
   /** Power loss, overheating, faults and other incidents. */
   public get simulate(): ChargerSimulator {
     return this.client.simulate;
+  }
+
+  /** Plugs in a car with a battery: the SoC rises while charging and charging stops at `targetSoc`. */
+  public plugIn(ev: EvOptions = {}, connectorId = 1): Promise<void> {
+    return this.client.plugIn(ev, connectorId);
+  }
+
+  public unplug(connectorId = 1): Promise<void> {
+    return this.client.unplug(connectorId);
   }
 
   /** Overrides how the charger answers a CSMS request. Returns a function that undoes it. */
@@ -187,6 +198,14 @@ export class Charger {
 
   public setSoC(percent: number, connectorId = 1): void {
     this.client.setSoC(percent, connectorId);
+  }
+
+  public getSoC(connectorId = 1): number | undefined {
+    return this.client.getSoC(connectorId);
+  }
+
+  public setTemperature(celsius: number, connectorId = 1): void {
+    this.client.setTemperature(celsius, connectorId);
   }
 
   /** Sets the charger's own clock, used for transaction and meter timestamps. */

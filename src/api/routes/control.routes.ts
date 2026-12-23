@@ -1,4 +1,5 @@
 import type express from 'express';
+import type { EvOptions } from '../../ev.js';
 import { ChargePointErrorCode, type ConnectorState } from '../../ocppClient.js';
 import { SimulationError, type ChargerSimulator, type FaultCode } from '../../simulation.js';
 import { sendError } from '../http/errorResponses.js';
@@ -29,7 +30,9 @@ export function registerControlRoutes<TEntry extends {
     localStart(connectorId: number, idTag: string): Promise<{ ok: boolean; reason?: string; transactionId?: number | null }>;
     stopConnector(connectorId: number): Promise<{ ok: boolean; reason?: string }>;
     setConnectorStatus(connectorId: number, state: ConnectorState): Promise<void>;
-    setPower(amps?: number, volts?: number): void;
+    setPower(amps?: number, volts?: number, phases?: 1 | 3): void;
+    plugIn(ev: EvOptions, connectorId?: number): Promise<void>;
+    unplug(connectorId?: number): Promise<void>;
     getPower(): { amps: number; volts: number; watts: number };
     disconnectWs(): Promise<void>;
     reconnectWs(): Promise<void>;
@@ -106,7 +109,11 @@ export function registerControlRoutes<TEntry extends {
   });
 
   app.post('/control/power', (req, res) => {
-    const { amps, volts } = req.body ?? {};
+    const { amps, volts, phases } = req.body ?? {};
+    if (phases != null && phases !== 1 && phases !== 3) {
+      sendError(res, 400, 'bad_request', 'phases must be 1 or 3');
+      return;
+    }
     const parsedAmps = parseOptionalFiniteNumber(amps, 'amps', res, { min: 0 });
     if (parsedAmps === null) return;
     const parsedVolts = parseOptionalFiniteNumber(volts, 'volts', res, { min: 0 });
@@ -116,6 +123,7 @@ export function registerControlRoutes<TEntry extends {
     entry.client.setPower(
       parsedAmps,
       parsedVolts,
+      phases ?? undefined,
     );
     res.status(200).json({ ok: true, power: entry.client.getPower() });
   });
@@ -155,6 +163,28 @@ export function registerControlRoutes<TEntry extends {
     }
   });
 
+  const carRoute = (path: string, action: (client: TEntry['client'], body: EvOptions, connectorId?: number) => Promise<void>) => {
+    app.post(path, async (req, res) => {
+      const body = req.body ?? {};
+      const connectorId = parseOptionalInteger(body.connectorId, 'connectorId', res, { min: 1 });
+      if (connectorId === null) return;
+      const entry = requireClientEntry(req, res);
+      if (!entry) return;
+      try {
+        await action(entry.client, body, connectorId);
+        res.status(200).json({ ok: true, evseId: entry.evseId });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof RangeError) sendError(res, 400, 'bad_request', message);
+        else if (['connector_not_found', 'ev_already_connected'].includes(message)) res.status(422).json({ ok: false, reason: message });
+        else sendUnexpectedError(res, `POST ${path}`, error);
+      }
+    });
+  };
+  carRoute('/control/plug-in', (client, { batteryKwh, soc, targetSoc, maxKw, phases }, connectorId) =>
+    client.plugIn({ batteryKwh, soc, targetSoc, maxKw, phases }, connectorId));
+  carRoute('/control/unplug', (client, _body, connectorId) => client.unplug(connectorId));
+
   app.post('/control/simulate/:scenario', async (req, res) => {
     const body = req.body ?? {};
     const connectorId = parseOptionalInteger(body.connectorId, 'connectorId', res, { min: 1 });
@@ -165,6 +195,11 @@ export function registerControlRoutes<TEntry extends {
     if (recoverAfterMs === null) return;
     const reduceToAmps = parseOptionalFiniteNumber(body.reduceToAmps, 'reduceToAmps', res, { min: 0.1 });
     if (reduceToAmps === null) return;
+
+    const rampMs = parseOptionalInteger(body.rampMs, 'rampMs', res, { min: 0 });
+    if (rampMs === null) return;
+    const temperature = parseOptionalFiniteNumber(body.temperature, 'temperature', res);
+    if (temperature === null) return;
 
     const { scenario } = req.params;
     const errorCode = body.errorCode;
@@ -185,7 +220,8 @@ export function registerControlRoutes<TEntry extends {
     const scenarios = new Map<string, () => Promise<void>>([
       ['power-loss', () => simulate.powerLoss({ forMs })],
       ['network-loss', () => simulate.networkLoss({ forMs })],
-      ['overheating', () => simulate.overheating({ ...fault, reduceToAmps })],
+      ['overheating', () => simulate.overheating({ ...fault, reduceToAmps, rampMs, temperature })],
+      ['phase-loss', () => simulate.phaseLoss(body.phase, fault)],
       ['fault', () => simulate.fault(errorCode as FaultCode, fault)],
       ['emergency-stop', () => simulate.emergencyStop(fault)],
       ['clear-fault', () => simulate.clearFault(connectorId)],
@@ -207,6 +243,10 @@ export function registerControlRoutes<TEntry extends {
       const outcome = await Promise.race([running, started]);
       res.status(outcome === 'started' ? 202 : 200).json({ ok: true, scenario, evseId: entry.evseId });
     } catch (error) {
+      if (error instanceof RangeError) {
+        sendError(res, 400, 'bad_request', error.message);
+        return;
+      }
       if (error instanceof SimulationError) {
         res.status(422).json({ ok: false, reason: error.reason });
         return;

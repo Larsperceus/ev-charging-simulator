@@ -11,10 +11,11 @@ export type { EvseConfigEntry } from './evseConfig.js';
 export { loadEvseConfig } from './evseConfig.js';
 
 export { ConnectorState, ChargePointErrorCode } from './ocppClient.js';
+export type { EvOptions } from './ev.js';
 export { SimulationError } from './simulation.js';
 export type { FaultCode, FaultOptions, OverheatingOptions } from './simulation.js';
 export type { MessageFilter, WaitOptions } from './messageLog.js';
-export type { CallBehaviour, CallOverride, Measurand, MeterOptions, BootOptions, LocalStartResult, LocalStopResult } from './ocppClient.js';
+export type { CallBehaviour, CallOverride, Measurand, MeterOptions, Phase, BootOptions, LocalStartResult, LocalStopResult } from './ocppClient.js';
 
 export { trafficBus } from './trafficBus.js';
 export type { TrafficEvent } from './trafficBus.js';

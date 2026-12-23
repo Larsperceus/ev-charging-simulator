@@ -211,6 +211,161 @@ describe('metering', () => {
   });
 });
 
+describe('cars with a battery', () => {
+  const measurands = ['Energy.Active.Import.Register', 'Power.Active.Import', 'SoC'] as const;
+  const meter = { startWh: 0, auto: false, measurands: [...measurands] };
+  const power = { amps: 16, volts: 230, phases: 3 as const };
+  const samples = (payload: any) => Object.fromEntries(payload.meterValue[0].sampledValue.map((s: any) => [s.measurand, s.value]));
+  const statuses = (t: Awaited<ReturnType<typeof setup>>) => t.sent('StatusNotification').map(s => s.status);
+
+  it('raises the SoC, suspends at the target and stays occupied until unplugged', async () => {
+    const t = await setup({ power, meter });
+    const start = Date.parse('2026-01-01T20:00:00Z');
+    t.charger.setClock(new Date(start));
+    t.charger.clearMessages();
+    await t.charger.plugIn({ batteryKwh: 60, soc: 20, targetSoc: 80, maxKw: 11 });
+    await t.charger.localStart();
+    await t.charger.fastForward(120);
+    expect(t.charger.getSoC()).toBe(56.7); // 20% + 22 of 60 kWh
+
+    await t.charger.fastForward(120);
+    expect(t.charger.getSoC()).toBe(80);
+    expect(t.charger.getMeterValue()).toBe(36_000);
+    const suspended = t.sent('StatusNotification').find(s => s.status === 'SuspendedEV');
+    // 36 kWh at 11 kW, although that is in the middle of an interval
+    expect(Math.abs(Date.parse(suspended.timestamp) - start - (36 / 11) * 60 * minute)).toBeLessThan(5_000);
+    expect(samples(t.sent('MeterValues').at(-1))).toEqual({ 'Energy.Active.Import.Register': '36.000', 'Power.Active.Import': '0', SoC: '80' });
+
+    await t.charger.stopConnector();
+    await t.charger.unplug();
+    expect(statuses(t)).toEqual(['Preparing', 'Charging', 'SuspendedEV', 'Finishing', 'Available']);
+    expect(t.charger.getSoC()).toBeUndefined();
+  });
+
+  it('takes less power when nearly full', async () => {
+    const t = await setup({ power, meter });
+    await t.charger.plugIn({ batteryKwh: 60, soc: 90, maxKw: 10 });
+    await t.charger.localStart();
+    expect(t.state().watts).toBe(5_500);
+    await t.charger.fastForward(24 * 60);
+    expect(t.charger.getSoC()).toBe(100);
+    expect(t.charger.getMeterValue()).toBe(6_000);
+  });
+
+  it('is limited by the charger and by the phases of the car', async () => {
+    const t = await setup({ power, meter });
+    await t.charger.plugIn({ maxKw: 50, phases: 1 });
+    await t.charger.localStart();
+    expect(t.state().watts).toBe(3_680);
+    expect(t.charger.getPower().watts).toBe(11_040);
+  });
+
+  it('suspends a full car right away and resumes after energy was used', async () => {
+    const t = await setup({ power, meter });
+    await t.charger.plugIn({ soc: 80, targetSoc: 80 });
+    await t.charger.localStart();
+    expect(t.state()).toMatchObject({ state: 'SuspendedEV', transactionId: 100 });
+    t.charger.setSoC(70);
+    await t.charger.simulate.evResumes();
+    await t.charger.fastForward(15);
+    expect(t.charger.getSoC()).toBeGreaterThan(70);
+  });
+
+  it('suspends in live mode too', async () => {
+    const t = await setup({ power, meter: { startWh: 0, variation: 0 } });
+    await t.request('ChangeConfiguration', { key: 'MeterValueSampleInterval', value: '0.05' });
+    await t.charger.plugIn({ batteryKwh: 0.01, soc: 50, targetSoc: 60, maxKw: 10 });
+    await t.charger.localStart();
+    await t.charger.waitForStatus('SuspendedEV');
+    expect(t.charger.getMeterValue()).toBe(1);
+  });
+
+  it('unplugging ends the transaction and frees the connector', async () => {
+    const t = await setup({ power, meter });
+    await t.charger.plugIn();
+    await expect(t.charger.plugIn()).rejects.toThrow('ev_already_connected');
+    await t.charger.localStart();
+    await t.charger.unplug();
+    expect(t.sent('StopTransaction')[0]).toMatchObject({ reason: 'EVDisconnected' });
+    expect(t.state().state).toBe('Available');
+    await t.charger.plugIn();
+    expect(t.state().state).toBe('Preparing');
+  });
+
+  it('starts remotely on the connector where the car is, and keeps the car through a power loss', async () => {
+    const t = await setup({ connectors: 2, power, meter });
+    await t.charger.plugIn({ soc: 30 }, 2);
+    await t.request('RemoteStartTransaction', { idTag: 'A' });
+    await t.charger.waitForStatus('Charging', { connectorId: 2 });
+    await t.charger.simulate.powerLoss({ forMs: 20 });
+    expect(t.state(1).state).toBe('Available');
+    expect(t.state(2)).toMatchObject({ state: 'Finishing', soc: 30 });
+    expect((await t.charger.localStart(2)).ok).toBe(true);
+  });
+
+  it('refuses impossible cars', async () => {
+    const t = await setup();
+    await expect(t.charger.plugIn({ soc: 120 })).rejects.toThrow(RangeError);
+    await expect(t.charger.plugIn({ batteryKwh: 0 })).rejects.toThrow(RangeError);
+    expect(t.state().state).toBe('Available');
+  });
+});
+
+describe('phases and temperature', () => {
+  const power = { amps: 16, volts: 230, phases: 3 as const };
+
+  it('sends values per phase and continues on two phases after a phase loss', async () => {
+    const t = await setup({ power, meter: { startWh: 0, auto: false, measurands: ['Power.Active.Import', 'Power.Offered', 'Current.Import', 'Current.Offered', 'Voltage'] } });
+    await t.charger.localStart();
+    const values = async () => {
+      await t.charger.fastForward(15);
+      return t.sent('MeterValues').at(-1).meterValue[0].sampledValue.map((s: any) => [s.measurand, s.phase, s.value]);
+    };
+    expect(await values()).toEqual([
+      ['Power.Active.Import', undefined, '11040'],
+      ['Power.Offered', undefined, '11040'],
+      ['Current.Import', 'L1', '16'], ['Current.Import', 'L2', '16'], ['Current.Import', 'L3', '16'],
+      ['Current.Offered', undefined, '16'],
+      ['Voltage', 'L1-N', '230'], ['Voltage', 'L2-N', '230'], ['Voltage', 'L3-N', '230'],
+    ]);
+
+    await t.charger.simulate.phaseLoss('L2');
+    expect(t.lastStatus()).toMatchObject({ status: 'Charging', errorCode: 'UnderVoltage', info: 'Phase L2 lost' });
+    const afterLoss = await values();
+    expect(afterLoss[0][2]).toBe('7360');
+    expect(afterLoss.filter((v: any) => v[1]?.startsWith('L2')).map((v: any) => v[2])).toEqual(['0', '0']);
+
+    await t.charger.simulate.clearFault();
+    expect((await values())[0][2]).toBe('11040');
+  });
+
+  it('gives a single-phase car no power when its phase is lost', async () => {
+    const t = await setup({ power });
+    await t.charger.plugIn({ phases: 1, maxKw: 7 });
+    await t.charger.localStart();
+    await t.charger.simulate.phaseLoss('L1');
+    await t.charger.fastForward(60);
+    expect(t.charger.getMeterValue()).toBe(0);
+  });
+
+  it('refuses a phase the charger does not have', async () => {
+    const t = await setup();
+    await expect(t.charger.simulate.phaseLoss('L2')).rejects.toThrow(RangeError);
+    expect(t.lastStatus()).toMatchObject({ errorCode: 'NoError' });
+  });
+
+  it('shows the temperature climbing before it faults', async () => {
+    const t = await setup({ meter: { startWh: 0, auto: false, measurands: ['Temperature'] } });
+    await t.charger.localStart();
+    await t.charger.simulate.overheating({ temperature: 100, rampMs: 40 });
+    const temperatures = t.sent('MeterValues').map(m => Number(m.meterValue[0].sampledValue[0].value));
+    expect(temperatures).toEqual([40, 55, 70, 85, 100]);
+    expect(t.state().state).toBe('Faulted');
+    await t.charger.simulate.clearFault();
+    expect(t.charger.getClient().getTemperature()).toBe(25);
+  });
+});
+
 describe('incidents', () => {
   it('power loss: abrupt disconnect, then StopTransaction with PowerLoss after booting', async () => {
     const t = await setup({ connectors: 2 });
@@ -315,7 +470,7 @@ describe('incidents', () => {
   it('fault: reports code and details on the given connector only', async () => {
     const t = await setup({ connectors: 2 });
     await t.charger.simulate.fault('GroundFailure', { connectorId: 2, info: 'RCD', vendorErrorCode: 'E42' });
-    expect(t.lastStatus()).toEqual({ connectorId: 2, status: 'Faulted', errorCode: 'GroundFailure', info: 'RCD', vendorErrorCode: 'E42' });
+    expect(t.lastStatus()).toMatchObject({ connectorId: 2, status: 'Faulted', errorCode: 'GroundFailure', info: 'RCD', vendorErrorCode: 'E42' });
     expect(t.state(1).state).toBe('Available');
     await expect(t.charger.simulate.fault('GroundFailure', { connectorId: 9 })).rejects.toThrow(SimulationError);
   });
@@ -392,6 +547,17 @@ describe('POST /control/simulate', () => {
     await post('fault', { errorCode: 'OverVoltage' }).expect(200);
     expect(t.lastStatus()).toMatchObject({ status: 'Faulted', errorCode: 'OverVoltage' });
     await post('clear-fault').expect(200);
+    await post('phase-loss').expect(400);
+    const car = (path: string, body: object = {}) =>
+      request(app).post(`/control/${path}`).send({ evseId: 'EVSE-QA', ...body });
+    await car('plug-in', { soc: 200 }).expect(400);
+    await car('plug-in', { soc: 50 }).expect(200);
+    await car('plug-in').expect(422, { ok: false, reason: 'ev_already_connected' });
+    const meters = await request(app).get('/meters').query({ evseId: 'EVSE-QA' }).expect(200);
+    expect(meters.body.meters[0]).toMatchObject({ state: 'Preparing', soc: 50, currentPower: 0 });
+    await car('unplug', { connectorId: 9 }).expect(422);
+    await car('unplug').expect(200);
+
     await post('power-loss', { forMs: 600 }).expect(202);
     expect(t.charger.isConnected()).toBe(false);
     await vi.waitFor(() => expect(t.charger.isConnected()).toBe(true), 3000);

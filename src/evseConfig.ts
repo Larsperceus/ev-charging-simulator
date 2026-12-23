@@ -8,7 +8,7 @@ export type EvseConfigEntry = {
   connectors?: number;
   csmsUrl?: string;
   brand?: string;
-  power?: { amps?: number; volts?: number };
+  power?: { amps?: number; volts?: number; phases?: 1 | 3 };
   boot?: Partial<BootOptions>;
   location?: { id?: string; name?: string };
   locationId?: string;

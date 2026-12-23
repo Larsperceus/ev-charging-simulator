@@ -12,7 +12,8 @@ import { FirmwareManager, FirmwareJob, FirmwareStatus } from './firmwareManager.
 import { parsePasswordChangeValue } from './utils/passwordParser.js';
 import { trafficBus, type TrafficEvent } from './trafficBus.js';
 import { MessageLog, waitUntil, type WaitOptions } from './messageLog.js';
-import { ChargerSimulator } from './simulation.js';
+import { ChargerSimulator, NORMAL_TEMPERATURE } from './simulation.js';
+import { Ev, type EvOptions } from './ev.js';
 
 export type LocalStartResult =
   | { ok: true; transactionId: number | null }
@@ -72,6 +73,8 @@ interface Connector {
   transactionId: number | null;
   meterValueWh: number;
   soc?: number;
+  ev?: Ev;
+  temperature: number;
   meterTimer: NodeJS.Timeout | null;
   idTag?: string;
   reservationId?: number | null;
@@ -86,18 +89,25 @@ interface Connector {
 const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'RemoteTrigger', 'Reservation'];
 
 interface PowerModel {
-  amps: number;  // default 16
-  volts: number; // default 230
+  amps: number;  // per phase, default 16
+  volts: number; // between phase and neutral, default 230
+  phases: 1 | 3; // default 1
 }
+
+const PHASES = ['L1', 'L2', 'L3'] as const;
+export type Phase = typeof PHASES[number];
 
 export type OcppPayload = Record<string, unknown>;
 
 const SUPPORTED_MEASURANDS = [
   'Energy.Active.Import.Register',
   'Power.Active.Import',
+  'Power.Offered',
   'Current.Import',
+  'Current.Offered',
   'Voltage',
   'SoC',
+  'Temperature',
 ] as const;
 export type Measurand = typeof SUPPORTED_MEASURANDS[number];
 
@@ -175,7 +185,8 @@ export class OcppClient {
   private stationState: ConnectorState = ConnectorState.Unavailable;
   private lastMessageAt: number | null = null;
   private rebootDelayMs = 2_000;
-  private power: PowerModel = { amps: 16, volts: 230 };
+  private power: PowerModel = { amps: 16, volts: 230, phases: 1 };
+  private readonly lostPhases = new Set<Phase>();
   private readonly configuration = new Map<string, { readonly: boolean; value: string }>();
   private chargerPassword = (process.env.ACE_LOGIN_PASSWORD ?? '').trim();
   private readonly firmwareManager: FirmwareManager;
@@ -224,6 +235,7 @@ export class OcppClient {
         transactionId: null,
         meterValueWh: Math.floor(Math.random() * 500) + 1000,
         meterTimer: null,
+        temperature: NORMAL_TEMPERATURE,
         reservationId: null,
         reservedIdTag: null,
         reservationExpiryAt: null,
@@ -249,9 +261,9 @@ export class OcppClient {
     if (expiresAt != null && expiresAt <= Date.now()) {
       this.clearReservation(connector);
       if (connector.state === ConnectorState.Reserved && connector.transactionId == null) {
-        connector.state = ConnectorState.Available;
-        this.stationState = ConnectorState.Available;
-        this.safeCall('StatusNotification', this.statusPayload(connector.id, ConnectorState.Available));
+        connector.state = this.restingState(connector);
+        this.stationState = connector.state;
+        this.safeCall('StatusNotification', this.statusPayload(connector.id, connector.state));
       }
       return true;
     }
@@ -278,7 +290,9 @@ export class OcppClient {
       id: c.id,
       state: c.state,
       errorCode: c.errorCode,
-      transactionId: c.transactionId
+      transactionId: c.transactionId,
+      watts: Math.round(this.activePower(c).watts),
+      soc: this.getSoC(c.id)
     }));
   }
   public getTransactionId(connectorId?: number) {
@@ -287,10 +301,12 @@ export class OcppClient {
     return null;
   }
   public getPower() {
-    const watts = this.power.amps * this.power.volts;
-    return { ...this.power, watts };
+    const phases = this.installedPhases().filter(phase => !this.lostPhases.has(phase)).length;
+    return { ...this.power, watts: this.power.amps * this.power.volts * phases };
   }
-  public setPower(amps?: number, volts?: number) {
+  /** Amps and volts are per phase, so 16 A at 230 V on 3 phases is 11 kW. */
+  public setPower(amps?: number, volts?: number, phases?: 1 | 3) {
+    if (phases === 1 || phases === 3) this.power.phases = phases;
     if (typeof amps === 'number' && amps > 0) this.power.amps = amps;
     if (typeof volts === 'number' && volts > 0) this.power.volts = volts;
   }
@@ -424,9 +440,64 @@ export class OcppClient {
     this.requireConnector(connectorId).meterValueWh = wh;
   }
 
+  /** Sets the state of charge, of the plugged-in car if there is one. */
   public setSoC(percent: number, connectorId = 1): void {
     if (!(percent >= 0 && percent <= 100)) throw new RangeError('SoC must be between 0 and 100');
-    this.requireConnector(connectorId).soc = percent;
+    const c = this.requireConnector(connectorId);
+    if (c.ev) c.ev.soc = percent;
+    else c.soc = percent;
+  }
+
+  /** In percent, with one decimal. Undefined when no car is plugged in and none was set. */
+  public getSoC(connectorId = 1): number | undefined {
+    const c = this.requireConnector(connectorId);
+    const soc = c.ev?.soc ?? c.soc;
+    return soc === undefined ? undefined : Math.round(soc * 10) / 10;
+  }
+
+  public getTemperature(connectorId = 1): number {
+    return this.requireConnector(connectorId).temperature;
+  }
+
+  public setTemperature(celsius: number, connectorId = 1): void {
+    if (!Number.isFinite(celsius)) throw new RangeError('Temperature must be a number');
+    this.requireConnector(connectorId).temperature = celsius;
+  }
+
+  public setPhaseLost(phase: Phase, lost: boolean): void {
+    if (!this.installedPhases().includes(phase)) throw new RangeError(`This charger has no phase ${phase}`);
+    if (lost) this.lostPhases.add(phase);
+    else this.lostPhases.delete(phase);
+  }
+
+  public restorePhases(): void {
+    this.lostPhases.clear();
+  }
+
+  /** Connects a car. Without one, the connector always draws the full power of the charger. */
+  public async plugIn(options: EvOptions = {}, connectorId = 1): Promise<void> {
+    const c = this.requireConnector(connectorId);
+    if (c.ev) throw new Error('ev_already_connected');
+    c.ev = new Ev(options);
+    if (c.state === ConnectorState.Available) {
+      await this.setConnectorStatus(connectorId, ConnectorState.Preparing);
+    }
+  }
+
+  /** Disconnects the car. During a transaction this is an EV-side disconnect. */
+  public async unplug(connectorId = 1): Promise<void> {
+    const c = this.requireConnector(connectorId);
+    c.ev = undefined;
+    if (c.transactionId != null) {
+      await this.setConnectorStatus(connectorId, ConnectorState.SuspendedEV);
+      if (this.getConfigurationValue('StopTransactionOnEVSideDisconnect') !== 'false') {
+        await this.stopTransaction(connectorId, 'EVDisconnected');
+      }
+      return;
+    }
+    if (c.state === ConnectorState.Preparing || c.state === ConnectorState.Finishing) {
+      await this.setConnectorStatus(connectorId, ConnectorState.Available);
+    }
   }
 
   /** The charger's own clock, used for all transaction and meter timestamps. */
@@ -455,8 +526,10 @@ export class OcppClient {
     try {
       for (let left = minutes; left > 0 && c.transactionId != null; left -= intervalMinutes) {
         const step = Math.min(left, intervalMinutes);
-        this.clockOffsetMs += step * 60_000;
-        c.meterValueWh += this.activePower(c).watts * (step / 60);
+        const chargedMinutes = this.deliverEnergy(c, step / 60) * 60;
+        this.clockOffsetMs += chargedMinutes * 60_000;
+        await this.suspendIfFull(c); // reported at the moment the car became full
+        this.clockOffsetMs += (step - chargedMinutes) * 60_000;
         await this.sendPeriodicMeterValues(c);
       }
     } finally {
@@ -470,10 +543,46 @@ export class OcppClient {
     return c;
   }
 
-  private activePower(c: Connector) {
-    return c.state === ConnectorState.Charging
-      ? this.getPower()
-      : { amps: 0, volts: this.power.volts, watts: 0 };
+  private installedPhases(): Phase[] {
+    return PHASES.slice(0, this.power.phases);
+  }
+
+  /** What actually flows: limited by the charger, the car and any lost phase. Amps are per phase. */
+  private activePower(c: Connector): { amps: number; watts: number; phases: Phase[] } {
+    const phases = this.installedPhases().slice(0, c.ev?.phases).filter(phase => !this.lostPhases.has(phase));
+    if (c.state !== ConnectorState.Charging || phases.length === 0) return { amps: 0, watts: 0, phases: [] };
+    const voltsTotal = this.power.volts * phases.length;
+    const watts = Math.min(this.power.amps * voltsTotal, c.ev?.acceptedWatts ?? Infinity);
+    return { amps: watts / voltsTotal, watts, phases };
+  }
+
+  /** Charges for up to `hours` and returns how long energy flowed: less than asked if the car became full. */
+  private deliverEnergy(c: Connector, hours: number, factor = 1): number {
+    const { ev } = c;
+    if (!ev || c.state !== ConnectorState.Charging) {
+      c.meterValueWh += this.activePower(c).watts * factor * hours;
+      return hours;
+    }
+
+    // Small steps, because the accepted power drops while the battery fills up
+    const maxStep = 10 / 3600;
+    let left = hours;
+    while (left > 1e-9 && !ev.isFull) {
+      const watts = this.activePower(c).watts * factor;
+      if (watts <= 0) return hours;
+      const step = Math.min(left, maxStep, ev.missingWh / watts);
+      c.meterValueWh += watts * step;
+      ev.add(watts * step);
+      left -= step;
+    }
+    return hours - left;
+  }
+
+  /** The car stops drawing power once it reached its target; the transaction stays open. */
+  private async suspendIfFull(c: Connector): Promise<void> {
+    if (c.state === ConnectorState.Charging && c.transactionId != null && c.ev?.isFull) {
+      await this.setConnectorStatus(c.id, ConnectorState.SuspendedEV);
+    }
   }
 
   private areMeasurandsSupported(csv: string): boolean {
@@ -485,19 +594,33 @@ export class OcppClient {
   }
 
   private meterValuesPayload(c: Connector, transactionId: number, context: string): OcppPayload {
-    const power = this.activePower(c);
-    const samples: Record<Measurand, OcppPayload | null> = {
-      'Energy.Active.Import.Register': { value: (Math.round(c.meterValueWh) / 1000).toFixed(3), location: 'Outlet', unit: 'kWh' },
-      'Power.Active.Import': { value: String(power.watts), location: 'Outlet', unit: 'W' },
-      'Current.Import': { value: String(power.amps), location: 'Outlet', unit: 'A' },
-      Voltage: { value: String(power.volts), location: 'Outlet', unit: 'V' },
-      SoC: c.soc === undefined ? null : { value: String(c.soc), location: 'EV', unit: 'Percent' },
+    const active = this.activePower(c);
+    const offered = c.state === ConnectorState.SuspendedEVSE
+      ? { amps: 0, watts: 0 }
+      : this.getPower();
+    const soc = this.getSoC(c.id);
+    const round = (value: number) => String(Math.round(value * 100) / 100);
+    // Per phase on a three-phase charger, a single value otherwise
+    const perPhase = (unit: string, valueOf: (phase: Phase) => number, suffix = ''): OcppPayload[] =>
+      this.installedPhases().map(phase => ({
+        value: round(valueOf(phase)),
+        location: 'Outlet',
+        unit,
+        ...(this.power.phases === 3 ? { phase: `${phase}${suffix}` } : {}),
+      }));
+    const samples: Record<Measurand, OcppPayload[]> = {
+      'Energy.Active.Import.Register': [{ value: (Math.round(c.meterValueWh) / 1000).toFixed(3), location: 'Outlet', unit: 'kWh' }],
+      'Power.Active.Import': [{ value: round(active.watts), location: 'Outlet', unit: 'W' }],
+      'Power.Offered': [{ value: round(offered.watts), location: 'Outlet', unit: 'W' }],
+      'Current.Import': perPhase('A', phase => (active.phases.includes(phase) ? active.amps : 0)),
+      'Current.Offered': [{ value: round(offered.amps), location: 'Outlet', unit: 'A' }],
+      Voltage: perPhase('V', phase => (this.lostPhases.has(phase) ? 0 : this.power.volts), '-N'),
+      SoC: soc === undefined ? [] : [{ value: String(Math.round(soc)), location: 'EV', unit: 'Percent' }],
+      Temperature: [{ value: round(c.temperature), location: 'Body', unit: 'Celsius' }],
     };
     const wanted = this.parseMeasurands(this.getConfigurationValue('MeterValuesSampledData') ?? '') as Measurand[];
-    const build = (names: Measurand[]) => names.flatMap(measurand => {
-      const sample = samples[measurand];
-      return sample ? [{ ...sample, context, measurand }] : [];
-    });
+    const build = (names: Measurand[]) =>
+      names.flatMap(measurand => samples[measurand].map(sample => ({ ...sample, context, measurand })));
     const sampledValue = build(wanted);
     return {
       connectorId: c.id,
@@ -853,11 +976,12 @@ export class OcppClient {
           idTag: c.idTag || '000000'
         });
         c.transactionId = null;
+        if (c.ev) c.ev.sessionEnded = true;
         c.state = this.takeIdleState(c);
         continue;
       }
       const before = statesBefore.get(c.id);
-      c.state = before && lasting.includes(before) ? before : ConnectorState.Available;
+      c.state = before && lasting.includes(before) ? before : this.restingState(c);
     }
   }
   public async localReset(type: 'Hard' | 'Soft' = 'Hard') {
@@ -946,9 +1070,8 @@ export class OcppClient {
   }
   private statusPayload(connectorId: number, status: ConnectorState, errorCode?: ChargePointErrorCode) {
     const connectorError = this.connectors.get(connectorId)?.errorCode ?? 'NoError';
-    return { connectorId, errorCode: errorCode ?? connectorError, status };
+    return { connectorId, errorCode: errorCode ?? connectorError, status, timestamp: this.now().toISOString() };
   }
-  private watts() { return this.power.amps * this.power.volts; }
 
   /* ===========================
    * Incoming (CSMS → CP)
@@ -1161,10 +1284,11 @@ export class OcppClient {
 
   private connectorForRemoteStart(payload: { connectorId?: number; idTag: string }): Connector | null {
     if (this.isBootRefused()) return null;
-    // Without a connectorId the charge point picks one itself: prefer a free connector
+    // Without a connectorId the charge point picks one itself: prefer one with a car waiting, then a free one
     const c = payload.connectorId != null
       ? this.connectors.get(payload.connectorId)
-      : [...this.connectors.values()].find(conn => conn.state === ConnectorState.Available && !this.isBusy(conn))
+      : [...this.connectors.values()].find(conn => conn.ev && conn.state === ConnectorState.Preparing && !this.isBusy(conn))
+        ?? [...this.connectors.values()].find(conn => conn.state === ConnectorState.Available && !this.isBusy(conn))
         ?? this.connectors.get(1);
     if (!c || this.isBusy(c) || this.isOutOfOrder(c) || !this.canStartWithIdTag(c, payload.idTag)) return null;
     return c;
@@ -1185,9 +1309,15 @@ export class OcppClient {
     }
   }
 
+  /** Usable but not charging. As long as a car is plugged in, the connector is not Available. */
+  private restingState(c: Connector): ConnectorState {
+    if (!c.ev) return ConnectorState.Available;
+    return c.ev.sessionEnded ? ConnectorState.Finishing : ConnectorState.Preparing;
+  }
+
   /** State for a connector that just became idle, honouring a scheduled ChangeAvailability. */
   private takeIdleState(c: Connector): ConnectorState {
-    const state = c.inoperativeWhenIdle ? ConnectorState.Unavailable : ConnectorState.Available;
+    const state = c.inoperativeWhenIdle ? ConnectorState.Unavailable : this.restingState(c);
     c.inoperativeWhenIdle = false;
     return state;
   }
@@ -1200,9 +1330,13 @@ export class OcppClient {
     const reservationId = c.reservationId;
     this.clearReservation(c);
     c.idTag = idTag;
+    if (c.ev) c.ev.sessionEnded = false;
+    const alreadyPreparing = c.state === ConnectorState.Preparing; // reported when the car was plugged in
     c.state = ConnectorState.Preparing;
     this.stationState = ConnectorState.Preparing;
-    await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Preparing));
+    if (!alreadyPreparing) {
+      await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Preparing));
+    }
 
     let startRes: OcppPayload;
     try {
@@ -1215,10 +1349,10 @@ export class OcppClient {
       });
     } catch (err: unknown) {
       if (c.state === ConnectorState.Preparing) {
-        c.state = ConnectorState.Available;
+        c.state = this.restingState(c);
         if (this.connected) {
-          this.stationState = ConnectorState.Available;
-          await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Available));
+          this.stationState = c.state;
+          await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
         }
       }
       throw err;
@@ -1251,6 +1385,7 @@ export class OcppClient {
     if (c.transactionId != null) {
       this.startMeterLoop(c);
     }
+    await this.suspendIfFull(c);
     return true;
   }
 
@@ -1405,9 +1540,9 @@ export class OcppClient {
     this.stopMeterLoop(c);
     if (!this.meterAuto) return;
     c.meterTimer = setInterval(async () => {
-      const wh = this.activePower(c).watts * (this.meterPeriod / 3_600_000);
-      c.meterValueWh += wh * (1 + (Math.random() * 2 - 1) * this.meterVariation);
+      this.deliverEnergy(c, this.meterPeriod / 3_600_000, 1 + (Math.random() * 2 - 1) * this.meterVariation);
       await this.sendPeriodicMeterValues(c);
+      await this.suspendIfFull(c);
     }, this.meterPeriod);
   }
 
@@ -1558,10 +1693,14 @@ export class OcppClient {
     }
 
     c.transactionId = null;
+    if (c.ev) c.ev.sessionEnded = true;
     if (!becomesFaulted) {
       c.state = this.takeIdleState(c);
       this.stationState = c.state;
-      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+      // With the car still plugged in it stays Finishing, which was reported above
+      if (c.state !== ConnectorState.Finishing) {
+        await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+      }
     }
   }
 
@@ -1815,7 +1954,7 @@ export class OcppClient {
         continue;
       }
       c.inoperativeWhenIdle = false;
-      c.state = inoperative ? ConnectorState.Unavailable : ConnectorState.Available;
+      c.state = inoperative ? ConnectorState.Unavailable : this.restingState(c);
       this.stationState = c.state;
       this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     }
@@ -1911,11 +2050,12 @@ export class OcppClient {
 
     if (c.transactionId != null) {
       this.doStopConnector(c, 'Remote').catch(() => undefined);
+      return { status: 'Unlocked' as const };
     }
 
-    c.state = ConnectorState.Available;
-    this.stationState = ConnectorState.Available;
-    this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Available));
+    c.state = this.restingState(c);
+    this.stationState = c.state;
+    this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     return { status: 'Unlocked' as const };
   }
 
@@ -2051,7 +2191,7 @@ export class OcppClient {
 
     if (connector.state === ConnectorState.Faulted) return { status: 'Faulted' as const };
     if (connector.state === ConnectorState.Unavailable) return { status: 'Unavailable' as const };
-    if (this.isBusy(connector) || connector.state === ConnectorState.Charging || connector.state === ConnectorState.Preparing) {
+    if (this.isBusy(connector) || connector.state !== ConnectorState.Available) {
       return { status: 'Occupied' as const };
     }
 
@@ -2077,9 +2217,9 @@ export class OcppClient {
       if (!current || current.reservationId !== payload.reservationId) return;
       this.clearReservation(current);
       if (current.transactionId == null && current.state === ConnectorState.Reserved) {
-        current.state = ConnectorState.Available;
-        this.stationState = ConnectorState.Available;
-        this.safeCall('StatusNotification', this.statusPayload(current.id, ConnectorState.Available));
+        current.state = this.restingState(current);
+        this.stationState = current.state;
+        this.safeCall('StatusNotification', this.statusPayload(current.id, current.state));
       }
     }, delayMs);
 
@@ -2097,9 +2237,9 @@ export class OcppClient {
 
       this.clearReservation(connector);
       if (connector.transactionId == null && connector.state === ConnectorState.Reserved) {
-        connector.state = ConnectorState.Available;
-        this.stationState = ConnectorState.Available;
-        this.safeCall('StatusNotification', this.statusPayload(connector.id, ConnectorState.Available));
+        connector.state = this.restingState(connector);
+        this.stationState = connector.state;
+        this.safeCall('StatusNotification', this.statusPayload(connector.id, connector.state));
       }
       found = true;
     }

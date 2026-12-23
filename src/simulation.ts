@@ -1,4 +1,6 @@
-import type { ChargePointErrorCode, ConnectorState, OcppClient, StopTransactionReason } from './ocppClient.js';
+import type { ChargePointErrorCode, ConnectorState, OcppClient, Phase, StopTransactionReason } from './ocppClient.js';
+
+export const NORMAL_TEMPERATURE = 25;
 
 export type FaultCode = Exclude<`${ChargePointErrorCode}`, 'NoError'>;
 
@@ -14,6 +16,10 @@ export type FaultOptions = {
 export type OverheatingOptions = Omit<FaultOptions, 'info'> & {
   /** Keep charging at this lower current and only report the error code, instead of faulting. */
   reduceToAmps?: number;
+  /** Peak temperature in Celsius. Default 90. */
+  temperature?: number;
+  /** Let the temperature climb over this time first, sending MeterValues along the way. Default 0. */
+  rampMs?: number;
 };
 
 export class SimulationError extends Error {
@@ -48,17 +54,31 @@ export class ChargerSimulator {
   }
 
   public async overheating(options: OverheatingOptions = {}): Promise<void> {
-    const { reduceToAmps, connectorId = 1, recoverAfterMs } = options;
+    const { reduceToAmps, connectorId = 1, recoverAfterMs, temperature = 90, rampMs = 0 } = options;
+    if (reduceToAmps !== undefined && !(reduceToAmps > 0)) throw new RangeError('reduceToAmps must be greater than 0');
+    this.requireConnector(connectorId);
+    if (!await this.heatUp(connectorId, temperature, rampMs)) return;
     if (reduceToAmps === undefined) {
       await this.raise('HighTemperature', 'Other', options);
       return;
     }
 
-    if (!(reduceToAmps > 0)) throw new RangeError('reduceToAmps must be greater than 0');
-    this.requireConnector(connectorId);
     this.ampsBeforeDerating ??= this.client.getPower().amps;
     this.client.setPower(reduceToAmps);
     await this.client.setConnectorWarning(connectorId, 'HighTemperature' as ChargePointErrorCode, options);
+    await this.recover(connectorId, recoverAfterMs);
+  }
+
+  /**
+   * One phase of a three-phase supply fails. Charging continues on the remaining phases,
+   * reported as UnderVoltage. A single-phase car on the lost phase gets no power at all.
+   */
+  public async phaseLoss(phase: Phase, options: FaultOptions = {}): Promise<void> {
+    const { connectorId = 1, recoverAfterMs } = options;
+    this.requireConnector(connectorId);
+    this.client.setPhaseLost(phase, true);
+    await this.client.setConnectorWarning(
+      connectorId, 'UnderVoltage' as ChargePointErrorCode, { info: `Phase ${phase} lost`, ...options });
     await this.recover(connectorId, recoverAfterMs);
   }
 
@@ -67,13 +87,15 @@ export class ChargerSimulator {
     await this.raise('OtherError', 'EmergencyStop', { info: 'Emergency stop pressed', ...options });
   }
 
-  /** Ends any fault or overheating on the connector and restores the original power. */
+  /** Ends any fault on the connector and restores the original power, phases and temperature. */
   public async clearFault(connectorId = 1): Promise<void> {
     this.requireConnector(connectorId);
     if (this.ampsBeforeDerating !== null) {
       this.client.setPower(this.ampsBeforeDerating);
       this.ampsBeforeDerating = null;
     }
+    this.client.restorePhases();
+    this.client.setTemperature(NORMAL_TEMPERATURE, connectorId);
     await this.client.setConnectorError(connectorId, 'NoError' as ChargePointErrorCode);
   }
 
@@ -82,10 +104,8 @@ export class ChargerSimulator {
    * when that is false the transaction stays open in SuspendedEV.
    */
   public async evDisconnects(connectorId = 1): Promise<void> {
-    await this.evPauses(connectorId);
-    if (this.client.getConfigurationValue('StopTransactionOnEVSideDisconnect') !== 'false') {
-      await this.client.stopTransaction(connectorId, 'EVDisconnected');
-    }
+    this.requireTransaction(connectorId);
+    await this.client.unplug(connectorId);
   }
 
   /** The EV stops drawing current, e.g. because the battery is full. The transaction stays open. */
@@ -97,6 +117,21 @@ export class ChargerSimulator {
   public async evResumes(connectorId = 1): Promise<void> {
     this.requireTransaction(connectorId);
     await this.client.setConnectorStatus(connectorId, 'Charging' as ConnectorState);
+  }
+
+  /** Returns false when cut short by shutdown(). */
+  private async heatUp(connectorId: number, target: number, rampMs: number): Promise<boolean> {
+    const steps = 5;
+    const start = this.client.getTemperature(connectorId);
+    for (let step = 1; rampMs > 0 && step < steps; step += 1) {
+      this.client.setTemperature(start + ((target - start) * step) / steps, connectorId);
+      if (this.requireConnector(connectorId).transactionId != null) {
+        await this.client.sendMeterValues(connectorId).catch(() => undefined);
+      }
+      if (!await this.client.pause(rampMs / (steps - 1))) return false;
+    }
+    this.client.setTemperature(target, connectorId);
+    return true;
   }
 
   private async raise(errorCode: FaultCode, reason: StopTransactionReason, options: FaultOptions): Promise<void> {

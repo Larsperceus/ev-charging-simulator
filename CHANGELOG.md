@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `waitForCall()`, `waitForMessage()`, `waitForStatus()`, `messages()` and `clearMessages()`.
 - `onCall()` to reject, delay, ignore or fail CSMS requests, and `sendRaw()` for malformed frames.
 - Predictable metering: `meter` options, `setMeterValue()`, `setSoC()`, `setClock()` and `fastForward()`. `MeterValuesSampledData` now determines the measurands sent.
+- `plugIn()` and `unplug()`: a car with a battery whose SoC rises while charging, that takes less power when nearly full and suspends at its target. Also `POST /control/plug-in` and `/control/unplug`.
+- Three-phase charging (`power.phases`), values per phase, and `simulate.phaseLoss()`.
+- Measurands `Power.Offered`, `Current.Offered` and `Temperature`; `simulate.overheating({ rampMs })` lets the temperature climb first.
+- `StatusNotification` includes a `timestamp`.
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
 
 ### Fixed

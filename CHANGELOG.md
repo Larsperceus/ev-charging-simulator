@@ -16,9 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three-phase charging (`power.phases`), values per phase, and `simulate.phaseLoss()`.
 - Measurands `Power.Offered`, `Current.Offered` and `Temperature`; `simulate.overheating({ rampMs })` lets the temperature climb first.
 - `StatusNotification` includes a `timestamp`.
+- Offline transactions: starts, stops and meter values are queued and delivered in order after a reconnect. Known idTags can start offline (`LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId`), `StopTransaction` is retried (`TransactionMessageAttempts`), and `getQueuedMessages()` shows what is waiting.
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
 
 ### Fixed
+- A transaction stopped while offline is no longer lost.
+- `ClearCache` clears the idTags the charger remembered.
 - The station itself (connector 0) is reported on boot, after a reset, on `ChangeAvailability` and on station-wide faults (`simulate.fault(code, { connectorId: 0 })`). Previously it stayed `Unavailable` after a reset. `getState()` no longer depends on which connector changed last.
 - `TriggerMessage`: covers the station and all connectors when no `connectorId` is given, sends meter values without a transaction, reports the real firmware and diagnostics status, and answers `NotImplemented` for unknown messages.
 - A reserved connector reports `Reserved` instead of `Unavailable`, and `StartTransaction` includes the `reservationId`. `ReserveNow` answers `Faulted` or `Unavailable` when applicable.

@@ -104,7 +104,7 @@ Returns `true` if the WebSocket is open and the `BootNotification` was accepted.
 
 #### `getState(): ConnectorState`
 
-Returns the state of the station: `Unavailable` when offline or out of order, `Faulted` on a station-wide fault, otherwise the state of the charging connector (or else connector 1). Use `getClient().getStateAll()` for the state per connector.
+Returns the state of the station: `Unavailable` after losing the connection or when out of order, `Faulted` on a station-wide fault, otherwise the state of the charging connector (or else connector 1). Use `getClient().getStateAll()` for the state per connector.
 
 ```typescript
 enum ConnectorState {
@@ -302,7 +302,7 @@ await charger.simulate.phaseLoss('L2');                       // three-phase: Un
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
 ```
 
-`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. A transaction stopped while offline, and meter values from that period, are not sent afterwards; the meter reading itself does keep running during a network loss. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
+`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
 
 The standalone server offers the same scenarios:
 
@@ -311,6 +311,25 @@ curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: applic
 ```
 
 Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
+
+### Working offline
+
+During a network loss charging continues. `StartTransaction`, `StopTransaction` and `MeterValues` are kept and sent in order, with their original timestamps, as soon as the CSMS accepts the charger again.
+
+```typescript
+await charger.localStart(1, 'TAG-1');                        // accepted once, so known to the charger
+const outage = charger.simulate.networkLoss({ forMs: 2_000 });
+await charger.fastForward(60);                               // an hour of charging, offline
+await charger.stopConnector();
+await charger.localStart(1, 'TAG-1');                        // starts offline
+charger.getQueuedMessages();                                 // what the CSMS still has to receive
+await outage;
+```
+
+- An offline start needs an idTag that was accepted before (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
+- A transaction started offline has a negative id until the CSMS assigns the real one.
+- If the CSMS answers `StopTransaction` with an error or not at all, it is sent again according to `TransactionMessageAttempts` and `TransactionMessageRetryInterval`. New transaction messages wait until then.
+- The queue lives in memory, so it is lost when the process ends.
 
 ### Cars with a battery
 

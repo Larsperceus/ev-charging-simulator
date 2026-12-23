@@ -169,6 +169,11 @@ export class Charger {
     return this.client.messages.find(filter);
   }
 
+  /** Transaction messages that still have to be sent, e.g. because the charger is offline. */
+  public getQueuedMessages() {
+    return this.client.getQueuedMessages();
+  }
+
   public clearMessages(): void {
     this.client.messages.clear();
   }

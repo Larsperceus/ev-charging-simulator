@@ -101,9 +101,10 @@ describe('OcppClient state transitions', () => {
     const client = createClient() as any;
     let stopReason: string | undefined;
 
-    client.safeCall = async (action: string, payload: any) => {
+    const { sendCall } = client;
+    client.sendCall = async (action: string, payload: any) => {
       if (action === 'StopTransaction') stopReason = payload.reason;
-      return undefined;
+      return sendCall(action, payload);
     };
 
     await client.localStart(1, 'IDTAG');

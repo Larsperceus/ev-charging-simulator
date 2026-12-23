@@ -145,6 +145,20 @@ type CallResultFrame = [3, string, OcppPayload];
 type CallErrorFrame = [4, string, string, string, OcppPayload];
 type OcppFrame = CallFrame | CallResultFrame | CallErrorFrame;
 
+/** StartTransaction, StopTransaction and MeterValues must arrive in order and survive an outage. */
+type TransactionMessage = {
+  action: string;
+  payload: OcppPayload;
+  attempts: number;
+  /** Position in time, because messages in flight return to the queue when the connection drops. */
+  sequence: number;
+  /** Set on a StartTransaction whose transactionId is not known yet. */
+  localTransactionId?: number;
+  onSent?: (result: OcppPayload) => void;
+};
+
+const MAX_QUEUED_MESSAGES = 1_000;
+
 type PendingRequest = {
   resolve: (payload: OcppPayload) => void;
   reject: (error: Error) => void;
@@ -174,7 +188,18 @@ export class OcppClient {
 
   private connected = false;
   private bootStatus: string | null = null;
-  private interruptedTransactions: OcppPayload[] = [];
+  /** False during a power loss or reboot, when nothing can start. */
+  private powered = true;
+  private readonly transactionQueue: TransactionMessage[] = [];
+  private nextSequence = 1;
+  private flushing = false;
+  private delivery: Promise<void> = Promise.resolve();
+  private retryTimer: NodeJS.Timeout | null = null;
+  /** Transactions started offline get a negative id until the CSMS assigns one; null if it never did. */
+  private readonly assignedTransactionIds = new Map<number, number | null>();
+  private nextLocalTransactionId = -1;
+  /** Accepted idTags with their expiry time, for starting without a connection. */
+  private readonly authorizationCache = new Map<string, number>();
   private readonly callOverrides = new Map<string, CallOverride>();
   private readonly pauses = new Set<(elapsed: boolean) => void>();
   private cancelOffline: (() => void) | null = null;
@@ -378,6 +403,7 @@ export class OcppClient {
   /** Like dropConnection(), but transactions end too and are reported with reason PowerLoss afterwards. */
   public losePower(forMs = 0): Promise<void> {
     const states = this.connectorStates();
+    this.powered = false;
     this.goOffline();
     this.cutOffTransactions('PowerLoss', states);
     return this.returnOnline(forMs);
@@ -552,7 +578,7 @@ export class OcppClient {
         await this.sendPeriodicMeterValues(c);
       }
     } finally {
-      if (c.transactionId != null && this.connected) this.startMeterLoop(c);
+      if (c.transactionId != null && this.powered && !this.isShuttingDown) this.startMeterLoop(c);
     }
   }
 
@@ -653,10 +679,122 @@ export class OcppClient {
   }
 
   private async sendPeriodicMeterValues(c: Connector): Promise<void> {
-    if (c.transactionId == null || !this.connected) return;
+    if (c.transactionId == null) return;
     // An empty MeterValuesSampledData switches periodic samples off
     if (this.parseMeasurands(this.getConfigurationValue('MeterValuesSampledData') ?? '').length === 0) return;
-    await this.safeCall('MeterValues', this.meterValuesPayload(c, c.transactionId, 'Sample.Periodic'));
+    await this.sendTransactionMessage('MeterValues', this.meterValuesPayload(c, c.transactionId, 'Sample.Periodic'));
+  }
+
+  /* ===========================
+   * Transaction messages
+   * =========================== */
+  /** Messages about transactions that the CSMS did not get yet, oldest first. */
+  public getQueuedMessages(): Array<{ action: string; payload: OcppPayload }> {
+    return this.transactionQueue.map(({ action, payload }) => ({ action, payload }));
+  }
+
+  /** Never rejects. Resolves once delivered, or when the message has to wait for a connection or retry. */
+  private async sendTransactionMessage(
+    action: string,
+    payload: OcppPayload,
+    options: Pick<TransactionMessage, 'localTransactionId' | 'onSent'> = {},
+  ): Promise<void> {
+    const message: TransactionMessage = { action, payload, attempts: 0, sequence: this.nextSequence++, ...options };
+    if (action === 'MeterValues' && this.connected && this.transactionQueue.length === 0) {
+      // Not worth holding up other messages for, so these are only kept when the connection is lost
+      try {
+        await this.sendCall(action, payload, 8000);
+      } catch (e: unknown) {
+        if (this.connected || this.isShuttingDown) {
+          this.log.warn(`${action} soft-failed: ${e instanceof Error ? e.message : String(e)}`);
+        } else {
+          this.enqueue(message);
+        }
+      }
+      return;
+    }
+    this.enqueue(message);
+    if (!this.retryTimer) await this.deliverTransactionMessages();
+  }
+
+  private enqueue(message: TransactionMessage): void {
+    const queue = this.transactionQueue;
+    if (queue.length >= MAX_QUEUED_MESSAGES) {
+      // OCPP allows dropping intermediate meter values; the first message may be in flight
+      const oldest = queue.findIndex((m, index) => index > 0 && m.action === 'MeterValues');
+      if (oldest > 0) queue.splice(oldest, 1);
+    }
+    const next = queue.findIndex(m => m.sequence > message.sequence);
+    queue.splice(next === -1 ? queue.length : next, 0, message);
+  }
+
+  private deliverTransactionMessages(): Promise<void> {
+    if (!this.flushing) this.delivery = this.flushTransactionQueue();
+    return this.delivery;
+  }
+
+  private async flushTransactionQueue(): Promise<void> {
+    this.flushing = true;
+    try {
+      while (this.connected && this.transactionQueue.length > 0) {
+        const message = this.transactionQueue[0];
+        const payload = this.withAssignedTransactionId(message.payload);
+        if (payload) {
+          try {
+            const result = await this.sendCall(message.action, payload, 8000);
+            message.onSent?.(result);
+          } catch (e: unknown) {
+            if (!this.connected) return; // sent again after the next boot
+            message.attempts += 1;
+            const reason = e instanceof Error ? e.message : String(e);
+            const maxAttempts = message.action === 'MeterValues' ? 1 : this.configuredNumber('TransactionMessageAttempts', 1);
+            if (message.attempts < maxAttempts) {
+              const waitMs = this.configuredNumber('TransactionMessageRetryInterval', 0) * message.attempts * 1000;
+              this.log.warn(`${message.action} failed, retrying in ${waitMs}ms: ${reason}`);
+              this.retryTimer = setTimeout(() => {
+                this.retryTimer = null;
+                void this.deliverTransactionMessages();
+              }, waitMs);
+              return;
+            }
+            this.log.warn(`${message.action} given up after ${message.attempts} attempts: ${reason}`);
+            if (message.localTransactionId !== undefined) {
+              this.assignedTransactionIds.set(message.localTransactionId, null);
+            }
+          }
+        }
+        this.transactionQueue.shift();
+      }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  /** Undefined if the CSMS never accepted the start, so it cannot place the message either. */
+  private withAssignedTransactionId(payload: OcppPayload): OcppPayload | undefined {
+    const id = payload.transactionId;
+    if (typeof id !== 'number' || id >= 0) return payload;
+    const assigned = this.assignedTransactionIds.get(id);
+    return assigned == null ? undefined : { ...payload, transactionId: assigned };
+  }
+
+  private configuredNumber(key: string, minimum: number): number {
+    const value = Number(this.getConfigurationValue(key));
+    return Number.isFinite(value) ? Math.max(minimum, value) : minimum;
+  }
+
+  private rememberIdTag(idTag: string, info: OcppPayload | undefined): void {
+    if (info?.status === undefined) return;
+    const expiry = typeof info.expiryDate === 'string' ? Date.parse(info.expiryDate) : NaN;
+    if (info.status === 'Accepted') this.authorizationCache.set(idTag, Number.isNaN(expiry) ? Infinity : expiry);
+    else this.authorizationCache.delete(idTag);
+  }
+
+  private canStartOffline(idTag: string): boolean {
+    if (!this.powered || this.isShuttingDown || this.isBootRefused()) return false;
+    const known = (this.authorizationCache.get(idTag) ?? 0) > this.now().getTime();
+    return (known && this.getConfigurationValue('LocalAuthorizeOffline') !== 'false')
+      || this.getConfigurationValue('AllowOfflineTxForUnknownId') === 'true';
   }
 
   /* ===========================
@@ -685,6 +823,7 @@ export class OcppClient {
 
     this.shouldReconnect = true;
     this.isShuttingDown = false;
+    this.powered = true;
     this.bootStatus = null;
     this.clearBootTimer();
     if (this.ws) {
@@ -810,9 +949,7 @@ export class OcppClient {
     for (const c of this.connectors.values()) {
       if (c.transactionId != null) this.startMeterLoop(c);
     }
-    for (const stop of this.interruptedTransactions.splice(0)) {
-      await this.safeCall('StopTransaction', stop);
-    }
+    await this.deliverTransactionMessages();
     this.reportedStationStatus = null;
     await this.syncStationStatus();
     for (const c of this.connectors.values()) {
@@ -870,6 +1007,7 @@ export class OcppClient {
   public async shutdown() {
     this.isShuttingDown = true;
     this.shouldReconnect = false;
+    this.connected = false;
     for (const finish of [...this.pauses]) finish(false);
     this.stopTimers();
     this.rejectAllPendingRequests('Client shutting down');
@@ -980,6 +1118,7 @@ export class OcppClient {
     if (this.ws && this.ws.readyState === this.ws.CONNECTING) this.ws.terminate();
 
     this.connected = false;
+    this.powered = false;
     this.cutOffTransactions('HardReset', statesBeforeReboot);
 
     // Wait to simulate power cycle / restart
@@ -998,7 +1137,7 @@ export class OcppClient {
     for (const c of this.connectors.values()) {
       this.stopMeterLoop(c);
       if (c.transactionId != null) {
-        this.interruptedTransactions.push({
+        void this.sendTransactionMessage('StopTransaction', {
           timestamp: this.now().toISOString(),
           transactionId: c.transactionId,
           meterStop: Math.round(c.meterValueWh),
@@ -1201,7 +1340,7 @@ export class OcppClient {
         break;
 
       case 'ClearCache':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'ClearCache.CALLRESULT');
+        this.sendCallResult(uniqueId, this.applyClearCache(), 'ClearCache.CALLRESULT');
         break;
 
       case 'RemoteStartTransaction':
@@ -1370,9 +1509,9 @@ export class OcppClient {
       await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Preparing));
     }
 
-    let startRes: OcppPayload;
+    let startRes: OcppPayload | null;
     try {
-      startRes = await this.sendCall('StartTransaction', {
+      startRes = await this.requestStart(c, idTag, {
         timestamp: this.now().toISOString(),
         connectorId: c.id,
         meterStart: Math.round(c.meterValueWh),
@@ -1390,7 +1529,7 @@ export class OcppClient {
       throw err;
     }
 
-    c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
+    if (startRes) c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
 
     // A fault can hit while waiting for the CSMS; the transaction then ends right away
     if (this.statesBeforeStationFault) {
@@ -1403,17 +1542,7 @@ export class OcppClient {
       return true;
     }
 
-    const idTagStatus = (startRes.idTagInfo as OcppPayload | undefined)?.status;
-    if (c.transactionId != null && idTagStatus !== undefined && idTagStatus !== 'Accepted') {
-      if (this.getConfigurationValue('StopTransactionOnInvalidId') !== 'false') {
-        await this.doStopConnector(c, 'DeAuthorized');
-      } else {
-        // OCPP 1.6: the transaction stays open but no energy is delivered
-        await this.setConnectorStatus(c.id, ConnectorState.SuspendedEVSE);
-        this.startMeterLoop(c);
-      }
-      return false;
-    }
+    if (startRes && await this.endIfDeauthorized(c, startRes)) return false;
 
     c.state = ConnectorState.Charging;
     this.stationState = this.deriveStationState();
@@ -1423,6 +1552,49 @@ export class OcppClient {
       this.startMeterLoop(c);
     }
     await this.suspendIfFull(c);
+    return true;
+  }
+
+  /** Returns null if the start has to wait for the CSMS; the transaction then runs under a local id. */
+  private async requestStart(c: Connector, idTag: string, payload: OcppPayload): Promise<OcppPayload | null> {
+    if (this.connected && this.transactionQueue.length === 0) {
+      try {
+        const result = await this.sendCall('StartTransaction', payload);
+        this.rememberIdTag(idTag, result.idTagInfo as OcppPayload | undefined);
+        return result;
+      } catch (err: unknown) {
+        // Without an answer the CSMS may or may not know the transaction, so a real charger sends it again
+        if (this.connected || !this.canStartOffline(idTag)) throw err;
+      }
+    }
+
+    const localTransactionId = this.nextLocalTransactionId--;
+    c.transactionId = localTransactionId;
+    void this.sendTransactionMessage('StartTransaction', payload, {
+      localTransactionId,
+      onSent: result => {
+        const assigned = typeof result.transactionId === 'number' ? result.transactionId : null;
+        this.assignedTransactionIds.set(localTransactionId, assigned);
+        this.rememberIdTag(idTag, result.idTagInfo as OcppPayload | undefined);
+        if (assigned === null || c.transactionId !== localTransactionId) return;
+        c.transactionId = assigned;
+        void this.endIfDeauthorized(c, result);
+      },
+    });
+    return null;
+  }
+
+  /** Stops or suspends a transaction whose idTag the CSMS did not accept after all. */
+  private async endIfDeauthorized(c: Connector, startResult: OcppPayload): Promise<boolean> {
+    const status = (startResult.idTagInfo as OcppPayload | undefined)?.status;
+    if (c.transactionId == null || status === undefined || status === 'Accepted') return false;
+    if (this.getConfigurationValue('StopTransactionOnInvalidId') !== 'false') {
+      await this.doStopConnector(c, 'DeAuthorized');
+    } else {
+      // OCPP 1.6: the transaction stays open but no energy is delivered
+      await this.setConnectorStatus(c.id, ConnectorState.SuspendedEVSE);
+      this.startMeterLoop(c);
+    }
     return true;
   }
 
@@ -1618,6 +1790,7 @@ export class OcppClient {
   private stopConnectionTimers() {
     this.clearBootTimer();
     if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
   private stopTimers() {
@@ -1634,7 +1807,7 @@ export class OcppClient {
    * Public control helpers
    * =========================== */
   public async localStart(connectorId = 1, idTag = 'LOCALTAG'): Promise<LocalStartResult> {
-    if (!this.connected) return { ok: false, reason: 'not_connected' };
+    if (!this.connected && !this.canStartOffline(idTag)) return { ok: false, reason: 'not_connected' };
     const c = this.connectors.get(connectorId);
     if (!c) return { ok: false, reason: 'connector_not_found' };
     if (this.isBusy(c)) return { ok: false, reason: 'already_charging' };
@@ -1642,7 +1815,7 @@ export class OcppClient {
     if (!this.canStartWithIdTag(c, idTag)) return { ok: false, reason: 'reservation_conflict' };
 
     return this.whileStarting<LocalStartResult>(c, async () => {
-      if (await this.authorize(idTag) !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
+      if (this.connected && await this.authorize(idTag) !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
       if (!await this.beginTransaction(c, idTag)) return { ok: false, reason: 'authorize_rejected' };
       return { ok: true, transactionId: c.transactionId };
     });
@@ -1777,17 +1950,17 @@ export class OcppClient {
     await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Finishing, c.errorCode));
 
     if (c.transactionId != null) {
-      const wh = Math.round(c.meterValueWh);
-
-      await this.safeCall('MeterValues', this.meterValuesPayload(c, c.transactionId, 'Transaction.End'));
-
-      await this.safeCall('StopTransaction', {
+      const stop = {
         timestamp: this.now().toISOString(),
-        transactionId: c.transactionId,
-        meterStop: wh,
+        meterStop: Math.round(c.meterValueWh),
         reason,
         idTag: c.idTag || '000000'
-      });
+      };
+      await this.sendTransactionMessage('MeterValues', this.meterValuesPayload(c, c.transactionId, 'Transaction.End'));
+      // A power loss in the meantime already ended it
+      if (c.transactionId != null) {
+        await this.sendTransactionMessage('StopTransaction', { ...stop, transactionId: c.transactionId });
+      }
     }
 
     c.transactionId = null;
@@ -1807,6 +1980,7 @@ export class OcppClient {
     try {
       const res = await this.sendCall('Authorize', { idTag });
       const tagInfo = res.idTagInfo as OcppPayload | undefined;
+      this.rememberIdTag(idTag, tagInfo);
       const status = String(tagInfo?.status ?? 'Rejected');
       return status as 'Accepted' | 'Rejected' | 'Invalid' | 'Blocked' | 'Expired' | 'ConcurrentTx';
     } catch (e: unknown) {
@@ -1844,7 +2018,12 @@ export class OcppClient {
     const txId = transactionId ?? c.transactionId;
     if (!txId && context !== 'Trigger') throw new Error('transaction_not_found');
 
-    return this.sendCall('MeterValues', this.meterValuesPayload(c, txId, context));
+    const payload = this.meterValuesPayload(c, txId, context);
+    if (txId && (!this.connected || this.transactionQueue.length > 0 || txId < 0)) {
+      await this.sendTransactionMessage('MeterValues', payload);
+      return {};
+    }
+    return this.sendCall('MeterValues', payload);
   }
 
   public async startTransaction(connectorId = 1, idTag = 'LOCALTAG') {
@@ -2066,6 +2245,7 @@ export class OcppClient {
   }
 
   public applyClearCache() {
+    this.authorizationCache.clear();
     return { status: 'Accepted' as const };
   }
 

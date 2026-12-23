@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-23
+
 ### Added
 - `charger.simulate`: power loss, network loss, overheating (fault or derating), every OCPP error code, emergency stop, and the EV pausing, resuming or disconnecting. Also available as `POST /control/simulate/{scenario}`.
 - `waitForCall()`, `waitForMessage()`, `waitForStatus()`, `messages()` and `clearMessages()`.
@@ -45,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NumberOfConnectors` matches the configured number of connectors.
 
 ### Changed
+- Added the MIT `LICENSE` file; the API documentation wrongly mentioned Apache 2.0.
+- Updated dependencies with known vulnerabilities.
+- Removed the outdated `bin/charger-service.exe`.
 - `FIRMWARE_REQUIRE_CHECKSUM` now defaults to `false`.
 - `SupportedFeatureProfiles` only lists implemented profiles; SmartCharging and LocalAuthListManagement (and the SmartCharging configuration keys) are no longer advertised.
 - `ChangeConfiguration` answers `NotSupported` for unknown keys, and `Rejected` for values that are not a valid number or boolean.

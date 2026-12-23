@@ -1,0 +1,29 @@
+{
+  "envs": {
+    "test": {
+      "companies": {
+        "example-company": {
+          "name": "Example Company",
+          "locations": {
+            "test-loc-1": {
+              "name": "Test Location 1",
+              "evses": [
+                {
+                  "evseId": "TEST-EXAMPLE-1",
+                  "connectors": 1,
+                  "csmsUrl": "ws://localhost:9000/ocpp1.6",
+                  "brand": "generic",
+                  "boot": {
+                    "chargePointVendor": "GenericVendor",
+                    "chargePointModel": "GenericModel",
+                    "firmwareVersion": "1.0.0"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

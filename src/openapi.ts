@@ -18,8 +18,8 @@ export const openApiSpec = {
 * Responses are JSON and optimized for operations, QA, and automation flows.
 `,
     license: {
-      name: 'Apache 2.0',
-      url: 'https://www.apache.org/licenses/LICENSE-2.0',
+      name: 'MIT',
+      url: 'https://opensource.org/license/mit',
     },
     contact: {
       name: 'EVSE Automation Team',

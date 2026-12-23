@@ -718,4 +718,4 @@ console.log(startTx?.payload);
 
 ## License
 
-MIT
+[MIT](LICENSE). Free to use, change and distribute, also commercially, as long as the copyright and license notice stay included.

@@ -94,6 +94,9 @@ interface PowerModel {
   phases: 1 | 3; // default 1
 }
 
+/** States that survive a restart; all others follow from whether a car is plugged in. */
+const LASTING_STATES = [ConnectorState.Unavailable, ConnectorState.Faulted, ConnectorState.Reserved];
+
 const PHASES = ['L1', 'L2', 'L3'] as const;
 export type Phase = typeof PHASES[number];
 
@@ -183,6 +186,12 @@ export class OcppClient {
   public readonly simulate = new ChargerSimulator(this);
   private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
+  private stationErrorCode = ChargePointErrorCode.NoError;
+  /** Set while a fault affects the whole station; holds the connector states to return to. */
+  private statesBeforeStationFault: Map<number, ConnectorState> | null = null;
+  private stationInoperative = false;
+  private reportedStationStatus: ConnectorState | null = null;
+  private pendingDiagnostics = 0;
   private lastMessageAt: number | null = null;
   private rebootDelayMs = 2_000;
   private power: PowerModel = { amps: 16, volts: 230, phases: 1 };
@@ -262,7 +271,7 @@ export class OcppClient {
       this.clearReservation(connector);
       if (connector.state === ConnectorState.Reserved && connector.transactionId == null) {
         connector.state = this.restingState(connector);
-        this.stationState = connector.state;
+        this.stationState = this.deriveStationState();
         this.safeCall('StatusNotification', this.statusPayload(connector.id, connector.state));
       }
       return true;
@@ -284,7 +293,17 @@ export class OcppClient {
 
   public isConnected() { return this.connected; }
   private isBootRefused() { return this.bootStatus != null && this.bootStatus !== 'Accepted'; }
+  /**
+   * The station as a whole: Unavailable when offline or out of order, Faulted on a station fault,
+   * otherwise the state of the charging connector or else the first one.
+   */
   public getState() { return this.stationState; }
+  /** What is reported for connector 0. */
+  public getStationStatus(): ConnectorState {
+    if (this.statesBeforeStationFault) return ConnectorState.Faulted;
+    const occupied = [...this.connectors.values()].some(c => this.isBusy(c));
+    return this.stationInoperative && !occupied ? ConnectorState.Unavailable : ConnectorState.Available;
+  }
   public getStateAll() {
     return [...this.connectors.values()].map(c => ({
       id: c.id,
@@ -593,7 +612,7 @@ export class OcppClient {
     return csv.split(',').map(m => m.trim()).filter(Boolean);
   }
 
-  private meterValuesPayload(c: Connector, transactionId: number, context: string): OcppPayload {
+  private meterValuesPayload(c: Connector, transactionId: number | null, context: string): OcppPayload {
     const active = this.activePower(c);
     const offered = c.state === ConnectorState.SuspendedEVSE
       ? { amps: 0, watts: 0 }
@@ -624,7 +643,7 @@ export class OcppClient {
     const sampledValue = build(wanted);
     return {
       connectorId: c.id,
-      transactionId,
+      ...(transactionId != null ? { transactionId } : {}),
       meterValue: [{
         timestamp: this.now().toISOString(),
         // OCPP requires at least one sample
@@ -794,12 +813,24 @@ export class OcppClient {
     for (const stop of this.interruptedTransactions.splice(0)) {
       await this.safeCall('StopTransaction', stop);
     }
+    this.reportedStationStatus = null;
+    await this.syncStationStatus();
     for (const c of this.connectors.values()) {
       await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     }
   }
 
+  /** Reports connector 0 if its status changed. */
+  private async syncStationStatus(): Promise<void> {
+    const status = this.getStationStatus();
+    if (status === this.reportedStationStatus) return;
+    this.reportedStationStatus = status;
+    await this.safeCall('StatusNotification', this.statusPayload(0, status));
+  }
+
   private deriveStationState(): ConnectorState {
+    const station = this.getStationStatus();
+    if (station !== ConnectorState.Available) return station;
     const all = [...this.connectors.values()];
     return (all.find(c => c.transactionId != null) ?? all[0])?.state ?? ConnectorState.Available;
   }
@@ -964,7 +995,6 @@ export class OcppClient {
 
   /** Ends transactions on the spot, to be reported once we are accepted again, and sets the states after restart. */
   private cutOffTransactions(reason: StopTransactionReason, statesBefore: Map<number, ConnectorState>): void {
-    const lasting = [ConnectorState.Unavailable, ConnectorState.Faulted, ConnectorState.Reserved];
     for (const c of this.connectors.values()) {
       this.stopMeterLoop(c);
       if (c.transactionId != null) {
@@ -981,7 +1011,7 @@ export class OcppClient {
         continue;
       }
       const before = statesBefore.get(c.id);
-      c.state = before && lasting.includes(before) ? before : this.restingState(c);
+      c.state = before && LASTING_STATES.includes(before) ? before : this.restingState(c);
     }
   }
   public async localReset(type: 'Hard' | 'Soft' = 'Hard') {
@@ -1069,7 +1099,9 @@ export class OcppClient {
     return result.message ?? 'Invalid payload';
   }
   private statusPayload(connectorId: number, status: ConnectorState, errorCode?: ChargePointErrorCode) {
-    const connectorError = this.connectors.get(connectorId)?.errorCode ?? 'NoError';
+    const connectorError = connectorId === 0
+      ? this.stationErrorCode
+      : this.connectors.get(connectorId)?.errorCode ?? 'NoError';
     return { connectorId, errorCode: errorCode ?? connectorError, status, timestamp: this.now().toISOString() };
   }
 
@@ -1303,8 +1335,8 @@ export class OcppClient {
       c.starting = false;
       if (c.inoperativeWhenIdle && c.transactionId == null) {
         c.state = this.takeIdleState(c);
-        this.stationState = c.state;
-        void this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+        this.stationState = this.deriveStationState();
+        void this.safeCall('StatusNotification', this.statusPayload(c.id, c.state)).then(() => this.syncStationStatus());
       }
     }
   }
@@ -1333,7 +1365,7 @@ export class OcppClient {
     if (c.ev) c.ev.sessionEnded = false;
     const alreadyPreparing = c.state === ConnectorState.Preparing; // reported when the car was plugged in
     c.state = ConnectorState.Preparing;
-    this.stationState = ConnectorState.Preparing;
+    this.stationState = this.deriveStationState();
     if (!alreadyPreparing) {
       await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Preparing));
     }
@@ -1351,7 +1383,7 @@ export class OcppClient {
       if (c.state === ConnectorState.Preparing) {
         c.state = this.restingState(c);
         if (this.connected) {
-          this.stationState = c.state;
+          this.stationState = this.deriveStationState();
           await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
         }
       }
@@ -1361,6 +1393,11 @@ export class OcppClient {
     c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
 
     // A fault can hit while waiting for the CSMS; the transaction then ends right away
+    if (this.statesBeforeStationFault) {
+      await this.doStopConnector(c, 'Other', true);
+      c.state = ConnectorState.Unavailable;
+      return true;
+    }
     if (this.connectors.get(c.id)?.state === ConnectorState.Faulted) {
       await this.setConnectorError(c.id, c.errorCode);
       return true;
@@ -1379,7 +1416,7 @@ export class OcppClient {
     }
 
     c.state = ConnectorState.Charging;
-    this.stationState = ConnectorState.Charging;
+    this.stationState = this.deriveStationState();
     await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Charging));
 
     if (c.transactionId != null) {
@@ -1470,48 +1507,61 @@ export class OcppClient {
   }
 
   private handleTriggerMessage(uniqueId: string, payload: { requestedMessage: string; connectorId?: number }) {
-    const requested = payload?.requestedMessage;
-    if (!requested) {
-      this.sendCallError(uniqueId, 'FormationViolation', 'Missing requestedMessage');
-      return;
-    }
+    const { status, send } = this.planTrigger(payload);
+    this.sendCallResult(uniqueId, { status }, 'TriggerMessage.CALLRESULT');
+    send?.().catch(() => undefined);
+  }
 
-    const connectorId = payload?.connectorId ?? 1;
+  /** Without a connectorId the message is sent for the station and every connector. */
+  private planTrigger(payload: { requestedMessage: string; connectorId?: number }): {
+    status: 'Accepted' | 'Rejected' | 'NotImplemented';
+    send?: () => Promise<unknown>;
+  } {
+    const { requestedMessage, connectorId } = payload;
+    const known = connectorId === undefined || connectorId === 0 || this.connectors.has(connectorId);
+    const ids = connectorId === undefined ? [0, ...this.connectors.keys()] : [connectorId];
 
-    switch (requested) {
+    switch (requestedMessage) {
       case 'Heartbeat':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.safeCall('Heartbeat', {});
-        return;
+        return { status: 'Accepted', send: () => this.sendHeartbeat() };
 
       case 'BootNotification':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.sendCall('BootNotification', { ...this.bootOpts }).catch(() => undefined);
-        return;
+        return { status: 'Accepted', send: () => this.sendBootNotification() };
 
       case 'StatusNotification':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.safeCall('StatusNotification', this.statusPayload(connectorId, this.connectors.get(connectorId)?.state ?? ConnectorState.Available));
-        return;
+        if (!known) return { status: 'Rejected' };
+        return {
+          status: 'Accepted',
+          send: async () => {
+            for (const id of ids) {
+              await this.sendStatusNotification(id, this.connectors.get(id)?.state ?? this.getStationStatus());
+            }
+          },
+        };
 
       case 'MeterValues':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.sendMeterValues(connectorId).catch(() => undefined);
-        return;
+        // There is no main meter, so nothing to send for connector 0
+        if (!known || connectorId === 0) return { status: 'Rejected' };
+        return {
+          status: 'Accepted',
+          send: async () => {
+            for (const id of ids) {
+              if (id !== 0) await this.sendMeterValues(id, undefined, 'Trigger');
+            }
+          },
+        };
 
       case 'DiagnosticsStatusNotification':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.diagnosticsStatusNotification('Uploaded').catch(() => undefined);
-        return;
+        return {
+          status: 'Accepted',
+          send: () => this.diagnosticsStatusNotification(this.pendingDiagnostics > 0 ? 'Uploading' : 'Idle'),
+        };
 
       case 'FirmwareStatusNotification':
-        this.sendCallResult(uniqueId, { status: 'Accepted' }, 'TriggerMessage.CALLRESULT');
-        this.firmwareStatusNotification('Installed').catch(() => undefined);
-        return;
+        return { status: 'Accepted', send: () => this.firmwareStatusNotification(this.firmwareManager.getActivity()) };
 
       default:
-        this.sendCallResult(uniqueId, { status: 'Rejected' }, 'TriggerMessage.CALLRESULT');
-        return;
+        return { status: 'NotImplemented' };
     }
   }
 
@@ -1615,7 +1665,7 @@ export class OcppClient {
       await this.doStopConnector(c, 'Remote');
     }
     c.state = state;
-    this.stationState = state;
+    this.stationState = this.deriveStationState();
     await this.safeCall('StatusNotification', this.statusPayload(connectorId, state, c.errorCode));
   }
 
@@ -1624,29 +1674,72 @@ export class OcppClient {
     errorCode: ChargePointErrorCode,
     options: { reason?: StopTransactionReason; info?: string; vendorErrorCode?: string } = {},
   ): Promise<boolean> {
+    if (connectorId === 0) {
+      await this.setStationError(errorCode, options);
+      return true;
+    }
     const c = this.connectors.get(connectorId);
     if (!c) return false;
 
     c.errorCode = errorCode;
 
     if (errorCode !== ChargePointErrorCode.NoError) {
+      this.statesBeforeStationFault?.set(c.id, ConnectorState.Faulted);
       c.state = ConnectorState.Faulted;
       if (c.transactionId != null) {
         await this.doStopConnector(c, options.reason ?? 'Other', true);
       }
       c.state = ConnectorState.Faulted;
-      this.stationState = c.state;
+      this.stationState = this.deriveStationState();
       await this.notifyError(c, options);
       return true;
     }
 
     // A warning can be cleared during a transaction, which then simply continues
     if (c.transactionId == null) {
-      c.state = this.takeIdleState(c);
-      this.stationState = c.state;
+      const idle = this.takeIdleState(c);
+      this.statesBeforeStationFault?.set(c.id, idle);
+      c.state = this.statesBeforeStationFault ? ConnectorState.Unavailable : idle;
+      this.stationState = this.deriveStationState();
     }
     await this.safeCall('StatusNotification', this.statusPayload(connectorId, c.state));
     return true;
+  }
+
+  /** A fault of the station itself: connector 0 is Faulted and none of the connectors can be used. */
+  private async setStationError(
+    errorCode: ChargePointErrorCode,
+    options: { reason?: StopTransactionReason; info?: string; vendorErrorCode?: string },
+  ): Promise<void> {
+    this.stationErrorCode = errorCode;
+    const connectors = [...this.connectors.values()];
+
+    if (errorCode === ChargePointErrorCode.NoError) {
+      const before = this.statesBeforeStationFault;
+      this.statesBeforeStationFault = null;
+      this.reportedStationStatus = null;
+      await this.syncStationStatus();
+      if (before) {
+        for (const c of connectors) {
+          const state = before.get(c.id);
+          c.state = state && LASTING_STATES.includes(state) ? state : this.takeIdleState(c);
+          await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+        }
+      }
+      this.stationState = this.deriveStationState();
+      return;
+    }
+
+    this.statesBeforeStationFault ??= this.connectorStates();
+    this.stationState = ConnectorState.Faulted;
+    this.reportedStationStatus = ConnectorState.Faulted;
+    await this.notifyError({ id: 0, state: ConnectorState.Faulted }, options);
+    for (const c of connectors) {
+      if (c.transactionId != null) await this.doStopConnector(c, options.reason ?? 'Other', true);
+      if (c.state === ConnectorState.Unavailable) continue;
+      c.state = ConnectorState.Unavailable;
+      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+    }
   }
 
   /** Reports an error code without interrupting anything, as OCPP allows for non-critical problems. */
@@ -1655,12 +1748,17 @@ export class OcppClient {
     errorCode: ChargePointErrorCode,
     options: { info?: string; vendorErrorCode?: string } = {},
   ): Promise<void> {
+    if (connectorId === 0) {
+      this.stationErrorCode = errorCode;
+      await this.notifyError({ id: 0, state: this.getStationStatus() }, options);
+      return;
+    }
     const c = this.requireConnector(connectorId);
     c.errorCode = errorCode;
     await this.notifyError(c, options);
   }
 
-  private async notifyError(c: Connector, { info, vendorErrorCode }: { info?: string; vendorErrorCode?: string }) {
+  private async notifyError(c: Pick<Connector, 'id' | 'state'>, { info, vendorErrorCode }: { info?: string; vendorErrorCode?: string }) {
     await this.safeCall('StatusNotification', {
       ...this.statusPayload(c.id, c.state),
       ...(info !== undefined ? { info } : {}),
@@ -1675,7 +1773,7 @@ export class OcppClient {
     this.stopMeterLoop(c);
 
     c.state = ConnectorState.Finishing;
-    this.stationState = ConnectorState.Finishing;
+    this.stationState = this.deriveStationState();
     await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Finishing, c.errorCode));
 
     if (c.transactionId != null) {
@@ -1696,12 +1794,13 @@ export class OcppClient {
     if (c.ev) c.ev.sessionEnded = true;
     if (!becomesFaulted) {
       c.state = this.takeIdleState(c);
-      this.stationState = c.state;
+      this.stationState = this.deriveStationState();
       // With the car still plugged in it stays Finishing, which was reported above
       if (c.state !== ConnectorState.Finishing) {
         await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
       }
     }
+    await this.syncStationStatus();
   }
 
   public async authorize(idTag: string): Promise<'Accepted' | 'Rejected' | 'Invalid' | 'Blocked' | 'Expired' | 'ConcurrentTx'> {
@@ -1739,13 +1838,13 @@ export class OcppClient {
     return this.sendCall('StatusNotification', this.statusPayload(connectorId, status, errorCode));
   }
 
-  public async sendMeterValues(connectorId: number, transactionId?: number) {
+  public async sendMeterValues(connectorId: number, transactionId?: number, context = 'Sample.Periodic') {
     const c = this.connectors.get(connectorId);
     if (!c) throw new Error('connector_not_found');
     const txId = transactionId ?? c.transactionId;
-    if (!txId) throw new Error('transaction_not_found');
+    if (!txId && context !== 'Trigger') throw new Error('transaction_not_found');
 
-    return this.sendCall('MeterValues', this.meterValuesPayload(c, txId, 'Sample.Periodic'));
+    return this.sendCall('MeterValues', this.meterValuesPayload(c, txId, context));
   }
 
   public async startTransaction(connectorId = 1, idTag = 'LOCALTAG') {
@@ -1760,12 +1859,12 @@ export class OcppClient {
     return true;
   }
 
-  public async diagnosticsStatusNotification(status: 'Idle' | 'Uploaded' | 'UploadFailed') {
+  public async diagnosticsStatusNotification(status: 'Idle' | 'Uploaded' | 'UploadFailed' | 'Uploading') {
     return this.sendCall('DiagnosticsStatusNotification', { status });
   }
 
   public async firmwareStatusNotification(
-    status: 'Downloading' | 'Downloaded' | 'Installing' | 'Installed' | 'DownloadFailed' | 'InstallationFailed'
+    status: 'Idle' | 'Downloading' | 'Downloaded' | 'Installing' | 'Installed' | 'DownloadFailed' | 'InstallationFailed'
   ) {
     const result = await this.sendCall('FirmwareStatusNotification', { status });
     if (status === 'Installed' && this.brandProfile?.firmware?.rebootAfterInstall) {
@@ -1945,6 +2044,7 @@ export class OcppClient {
       return { status: 'Rejected' as const };
     }
 
+    if (payload.connectorId === 0) this.stationInoperative = inoperative;
     let scheduled = false;
     for (const c of targets) {
       // OCPP 1.6: a running transaction is not interrupted, the change applies once it ends
@@ -1955,8 +2055,12 @@ export class OcppClient {
       }
       c.inoperativeWhenIdle = false;
       c.state = inoperative ? ConnectorState.Unavailable : this.restingState(c);
-      this.stationState = c.state;
+      this.stationState = this.deriveStationState();
       this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+    }
+    if (payload.connectorId === 0) {
+      this.stationState = this.deriveStationState();
+      void this.syncStationStatus();
     }
     return { status: scheduled ? 'Scheduled' as const : 'Accepted' as const };
   }
@@ -1966,43 +2070,12 @@ export class OcppClient {
   }
 
   public async applyTriggerMessage(payload: { requestedMessage: string; connectorId?: number }) {
-    const requested = payload?.requestedMessage;
-    if (!requested) {
+    if (!payload?.requestedMessage) {
       return { status: 'Rejected' as const, error: 'requestedMessage is required' };
     }
-
-    const connectorId = payload?.connectorId ?? 1;
-    switch (requested) {
-      case 'Heartbeat':
-        await this.sendHeartbeat().catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      case 'BootNotification':
-        await this.sendBootNotification().catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      case 'StatusNotification':
-        await this.sendStatusNotification(
-          connectorId,
-          this.connectors.get(connectorId)?.state ?? ConnectorState.Available
-        ).catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      case 'MeterValues':
-        await this.sendMeterValues(connectorId).catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      case 'DiagnosticsStatusNotification':
-        await this.diagnosticsStatusNotification('Uploaded').catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      case 'FirmwareStatusNotification':
-        await this.firmwareStatusNotification('Installed').catch(() => undefined);
-        return { status: 'Accepted' as const };
-
-      default:
-        return { status: 'Rejected' as const, error: 'unsupported_requested_message' };
-    }
+    const { status, send } = this.planTrigger(payload);
+    await send?.().catch(() => undefined);
+    return status === 'NotImplemented' ? { status, error: 'unsupported_requested_message' } : { status };
   }
 
   public async applyRemoteStart(payload: { connectorId?: number; idTag: string }) {
@@ -2054,7 +2127,7 @@ export class OcppClient {
     }
 
     c.state = this.restingState(c);
-    this.stationState = c.state;
+    this.stationState = this.deriveStationState();
     this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     return { status: 'Unlocked' as const };
   }
@@ -2154,13 +2227,17 @@ export class OcppClient {
       this.diagnosticsStatusNotification('UploadFailed').catch(e => {
         this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`);
       });
+      this.pendingDiagnostics += 1;
       setTimeout(() => {
+        this.pendingDiagnostics -= 1;
         this.diagnosticsStatusNotification('Uploaded').catch(e => {
           this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`);
         });
       }, retryIntervalMs);
     } else {
+      this.pendingDiagnostics += 1;
       setTimeout(() => {
+        this.pendingDiagnostics -= 1;
         this.diagnosticsStatusNotification('Uploaded').catch(e => {
           this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`);
         });
@@ -2208,7 +2285,7 @@ export class OcppClient {
     connector.reservedIdTag = payload.idTag;
     connector.reservationExpiryAt = expiry.getTime();
     connector.state = ConnectorState.Reserved;
-    this.stationState = ConnectorState.Reserved;
+    this.stationState = this.deriveStationState();
     this.safeCall('StatusNotification', this.statusPayload(connector.id, ConnectorState.Reserved));
 
     const delayMs = Math.max(1, expiry.getTime() - Date.now());
@@ -2218,7 +2295,7 @@ export class OcppClient {
       this.clearReservation(current);
       if (current.transactionId == null && current.state === ConnectorState.Reserved) {
         current.state = this.restingState(current);
-        this.stationState = current.state;
+        this.stationState = this.deriveStationState();
         this.safeCall('StatusNotification', this.statusPayload(current.id, current.state));
       }
     }, delayMs);
@@ -2238,7 +2315,7 @@ export class OcppClient {
       this.clearReservation(connector);
       if (connector.transactionId == null && connector.state === ConnectorState.Reserved) {
         connector.state = this.restingState(connector);
-        this.stationState = connector.state;
+        this.stationState = this.deriveStationState();
         this.safeCall('StatusNotification', this.statusPayload(connector.id, connector.state));
       }
       found = true;

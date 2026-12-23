@@ -516,7 +516,7 @@ export const openApiSpec = {
                 type: 'object',
                 properties: {
                   evseId: { type: 'string' },
-                  connectorId: { type: 'integer', minimum: 1, default: 1 },
+                  connectorId: { type: 'integer', minimum: 0, default: 1, description: '0 is the station itself (fault, overheating, emergency-stop, clear-fault)' },
                   forMs: { type: 'integer', minimum: 0, default: 5000, description: 'Outage duration (power-loss, network-loss)' },
                   errorCode: { type: 'string', description: 'OCPP 1.6 error code (required for fault)', example: 'GroundFailure' },
                   info: { type: 'string' },

@@ -77,8 +77,9 @@ describe('reconnect and reset', () => {
 
     t.drop();
 
-    await vi.waitFor(() => expect(t.of('StatusNotification')).toHaveLength(2), 3000);
+    await vi.waitFor(() => expect(t.of('StatusNotification')).toHaveLength(3), 3000);
     expect(t.of('StatusNotification')).toMatchObject([
+      { connectorId: 0, status: 'Available' },
       { connectorId: 1, status: 'Available' },
       { connectorId: 2, status: 'Charging' },
     ]);
@@ -170,7 +171,10 @@ describe('ChangeAvailability during a transaction', () => {
 
     await t.charger.stopConnector(1);
     expect(t.states()).toEqual(['Unavailable', 'Unavailable']);
-    expect(t.of('StatusNotification').at(-1)).toMatchObject({ connectorId: 1, status: 'Unavailable' });
+    expect(t.of('StatusNotification').slice(-2)).toMatchObject([
+      { connectorId: 1, status: 'Unavailable' },
+      { connectorId: 0, status: 'Unavailable' },
+    ]);
   });
 
   it('can be cancelled with Operative', async () => {

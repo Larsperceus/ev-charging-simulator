@@ -45,6 +45,11 @@ export class FirmwareManager {
     return this.state;
   }
 
+  /** Idle unless an update is running, as reported on a TriggerMessage. */
+  public getActivity(): FirmwareStatus {
+    return this.busy ? this.state : 'Idle';
+  }
+
   public setSchedule(overrides: Partial<FirmwareSchedule>) {
     this.schedule = { ...this.schedule, ...overrides };
   }

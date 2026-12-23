@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
 
 ### Fixed
+- The station itself (connector 0) is reported on boot, after a reset, on `ChangeAvailability` and on station-wide faults (`simulate.fault(code, { connectorId: 0 })`). Previously it stayed `Unavailable` after a reset. `getState()` no longer depends on which connector changed last.
+- `TriggerMessage`: covers the station and all connectors when no `connectorId` is given, sends meter values without a transaction, reports the real firmware and diagnostics status, and answers `NotImplemented` for unknown messages.
 - A reserved connector reports `Reserved` instead of `Unavailable`, and `StartTransaction` includes the `reservationId`. `ReserveNow` answers `Faulted` or `Unavailable` when applicable.
 - A fault stops the transaction with reason `Other`; `Error` is not a valid OCPP 1.6 reason.
 - A transaction whose `StartTransaction` response does not accept the idTag is stopped (`DeAuthorized`), or suspended when `StopTransactionOnInvalidId` is `false`.

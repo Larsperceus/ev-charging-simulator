@@ -5,6 +5,7 @@ export const NORMAL_TEMPERATURE = 25;
 export type FaultCode = Exclude<`${ChargePointErrorCode}`, 'NoError'>;
 
 export type FaultOptions = {
+  /** 0 is the station itself: all connectors become unusable. Default 1. */
   connectorId?: number;
   /** Free text sent along in the StatusNotification. */
   info?: string;
@@ -56,7 +57,7 @@ export class ChargerSimulator {
   public async overheating(options: OverheatingOptions = {}): Promise<void> {
     const { reduceToAmps, connectorId = 1, recoverAfterMs, temperature = 90, rampMs = 0 } = options;
     if (reduceToAmps !== undefined && !(reduceToAmps > 0)) throw new RangeError('reduceToAmps must be greater than 0');
-    this.requireConnector(connectorId);
+    this.requireTarget(connectorId);
     if (!await this.heatUp(connectorId, temperature, rampMs)) return;
     if (reduceToAmps === undefined) {
       await this.raise('HighTemperature', 'Other', options);
@@ -75,7 +76,7 @@ export class ChargerSimulator {
    */
   public async phaseLoss(phase: Phase, options: FaultOptions = {}): Promise<void> {
     const { connectorId = 1, recoverAfterMs } = options;
-    this.requireConnector(connectorId);
+    this.requireTarget(connectorId);
     this.client.setPhaseLost(phase, true);
     await this.client.setConnectorWarning(
       connectorId, 'UnderVoltage' as ChargePointErrorCode, { info: `Phase ${phase} lost`, ...options });
@@ -89,13 +90,13 @@ export class ChargerSimulator {
 
   /** Ends any fault on the connector and restores the original power, phases and temperature. */
   public async clearFault(connectorId = 1): Promise<void> {
-    this.requireConnector(connectorId);
+    this.requireTarget(connectorId);
     if (this.ampsBeforeDerating !== null) {
       this.client.setPower(this.ampsBeforeDerating);
       this.ampsBeforeDerating = null;
     }
     this.client.restorePhases();
-    this.client.setTemperature(NORMAL_TEMPERATURE, connectorId);
+    for (const id of this.targets(connectorId)) this.client.setTemperature(NORMAL_TEMPERATURE, id);
     await this.client.setConnectorError(connectorId, 'NoError' as ChargePointErrorCode);
   }
 
@@ -122,21 +123,24 @@ export class ChargerSimulator {
   /** Returns false when cut short by shutdown(). */
   private async heatUp(connectorId: number, target: number, rampMs: number): Promise<boolean> {
     const steps = 5;
-    const start = this.client.getTemperature(connectorId);
+    const targets = this.targets(connectorId);
+    const start = this.client.getTemperature(targets[0]);
     for (let step = 1; rampMs > 0 && step < steps; step += 1) {
-      this.client.setTemperature(start + ((target - start) * step) / steps, connectorId);
-      if (this.requireConnector(connectorId).transactionId != null) {
-        await this.client.sendMeterValues(connectorId).catch(() => undefined);
+      for (const id of targets) {
+        this.client.setTemperature(start + ((target - start) * step) / steps, id);
+        if (this.requireConnector(id).transactionId != null) {
+          await this.client.sendMeterValues(id).catch(() => undefined);
+        }
       }
       if (!await this.client.pause(rampMs / (steps - 1))) return false;
     }
-    this.client.setTemperature(target, connectorId);
+    for (const id of targets) this.client.setTemperature(target, id);
     return true;
   }
 
   private async raise(errorCode: FaultCode, reason: StopTransactionReason, options: FaultOptions): Promise<void> {
     const { connectorId = 1, recoverAfterMs, info, vendorErrorCode } = options;
-    this.requireConnector(connectorId);
+    this.requireTarget(connectorId);
     await this.client.setConnectorError(connectorId, errorCode as ChargePointErrorCode, { reason, info, vendorErrorCode });
     await this.recover(connectorId, recoverAfterMs);
   }
@@ -144,6 +148,14 @@ export class ChargerSimulator {
   private async recover(connectorId: number, afterMs: number | undefined): Promise<void> {
     if (afterMs === undefined) return;
     if (await this.client.pause(afterMs)) await this.clearFault(connectorId);
+  }
+
+  private requireTarget(connectorId: number): void {
+    if (connectorId !== 0) this.requireConnector(connectorId);
+  }
+
+  private targets(connectorId: number): number[] {
+    return connectorId === 0 ? this.client.getStateAll().map(c => c.id) : [connectorId];
   }
 
   private requireConnector(connectorId: number) {

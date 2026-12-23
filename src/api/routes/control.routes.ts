@@ -187,7 +187,7 @@ export function registerControlRoutes<TEntry extends {
 
   app.post('/control/simulate/:scenario', async (req, res) => {
     const body = req.body ?? {};
-    const connectorId = parseOptionalInteger(body.connectorId, 'connectorId', res, { min: 1 });
+    const connectorId = parseOptionalInteger(body.connectorId, 'connectorId', res, { min: 0 });
     if (connectorId === null) return;
     const forMs = parseOptionalInteger(body.forMs, 'forMs', res, { min: 0 });
     if (forMs === null) return;

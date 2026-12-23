@@ -104,7 +104,7 @@ Returns `true` if the WebSocket is open and the `BootNotification` was accepted.
 
 #### `getState(): ConnectorState`
 
-Returns the current station-level connector state.
+Returns the state of the station: `Unavailable` when offline or out of order, `Faulted` on a station-wide fault, otherwise the state of the charging connector (or else connector 1). Use `getClient().getStateAll()` for the state per connector.
 
 ```typescript
 enum ConnectorState {
@@ -302,7 +302,7 @@ await charger.simulate.phaseLoss('L2');                       // three-phase: Un
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
 ```
 
-`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. A transaction stopped while offline, and meter values from that period, are not sent afterwards; the meter reading itself does keep running during a network loss. `fault()` accepts every OCPP 1.6 error code.
+`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. A transaction stopped while offline, and meter values from that period, are not sent afterwards; the meter reading itself does keep running during a network loss. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
 
 The standalone server offers the same scenarios:
 

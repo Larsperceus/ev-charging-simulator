@@ -380,7 +380,7 @@ describe('incidents', () => {
     await back;
 
     const actions = t.charger.messages({ dir: 'send' }).map(m => m.action);
-    expect(actions).toEqual(['BootNotification', 'StopTransaction', 'StatusNotification', 'StatusNotification']);
+    expect(actions).toEqual(['BootNotification', 'StopTransaction', 'StatusNotification', 'StatusNotification', 'StatusNotification']);
     expect(t.sent('StopTransaction')[0]).toMatchObject({ transactionId: 100, meterStop: 5_000, reason: 'PowerLoss' });
     expect(t.state(2)).toMatchObject({ state: 'Available', transactionId: null });
   });

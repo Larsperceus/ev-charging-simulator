@@ -297,7 +297,7 @@ describe('OcppClient state transitions', () => {
     expect(missing.status).toBe('Rejected');
 
     const unsupported = await client.applyTriggerMessage({ requestedMessage: 'UnknownMessage' });
-    expect(unsupported.status).toBe('Rejected');
+    expect(unsupported.status).toBe('NotImplemented');
   });
 
   it('applies strict configuration rules and readonly rejection', () => {

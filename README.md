@@ -75,7 +75,9 @@ Properties on the constructor take precedence over options for fields that appea
 
 #### `connect(): Promise<void>`
 
-Opens the WebSocket, sends `BootNotification`, and waits for the CSMS to accept it. Resolves once the charger is ready. Rejects if the WebSocket cannot connect or if the boot is rejected.
+Opens the WebSocket, sends `BootNotification`, and waits for the CSMS to accept it. Resolves once the charger is ready. Rejects if the WebSocket cannot connect or if the boot is rejected. While the CSMS answers `Pending`, the promise stays pending and the boot is retried after the interval the CSMS returned.
+
+After a rejection the charger keeps retrying in the background; call `shutdown()` to give up.
 
 ```typescript
 await charger.connect();
@@ -89,7 +91,7 @@ Closes the WebSocket without preventing reconnection. The charger will reconnect
 
 #### `reconnect(): Promise<void>`
 
-Forces a reconnection attempt immediately.
+Forces a reconnection attempt immediately. Resolves and rejects like `connect()`.
 
 #### `shutdown(): Promise<void>`
 

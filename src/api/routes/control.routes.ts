@@ -127,7 +127,8 @@ export function registerControlRoutes<TEntry extends {
   app.post('/control/reconnect', async (_req, res) => {
     const entry = requireClientEntry(_req, res);
     if (!entry) return;
-    await entry.client.reconnectWs();
+    // Only triggers the attempt; the outcome is visible via the status endpoints
+    entry.client.reconnectWs().catch(() => undefined);
     res.status(200).json({ ok: true, evseId: entry.evseId });
   });
 

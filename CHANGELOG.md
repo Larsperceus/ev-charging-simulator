@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `connect()` and `reconnect()` now wait for the CSMS to accept the `BootNotification`, and reject on connection or boot failure. Previously they resolved immediately.
+- `BootNotification` status is respected: the charger is only connected after `Accepted`, and retries after the returned interval on `Pending` or `Rejected`.
+- A CSMS error on `StartTransaction` (after a remote start) or `FirmwareStatusNotification` no longer crashes the process. A connector whose `StartTransaction` fails returns to `Available`.
+- `ConnectorState` is exported as a runtime value, not only as a type.
+
 ## [1.1.0] - 2026-06-19
 
 ### Added

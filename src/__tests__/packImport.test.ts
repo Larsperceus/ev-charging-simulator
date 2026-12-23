@@ -23,5 +23,6 @@ describe('npm package tarball integration', () => {
     expect(typeof imported.Charger).toBe('function');
     expect(typeof imported.createChargers).toBe('function');
     expect(typeof imported.loadChargersFromConfig).toBe('function');
+    expect(imported.ConnectorState.Charging).toBe('Charging');
   });
 });

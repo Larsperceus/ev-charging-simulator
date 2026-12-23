@@ -113,6 +113,8 @@ export class OcppClient {
   private readonly connectors = new Map<number, Connector>();
 
   private connected = false;
+  private bootStatus: string | null = null;
+  private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
   private lastMessageAt: number | null = null;
   private rebootDelayMs = 2_000;
@@ -142,7 +144,9 @@ export class OcppClient {
     this.firmwareManager = new FirmwareManager({
       schedule: { downloadMs: 500, installMs: 500 },
       onStatus: async status => {
-        await this.firmwareStatusNotification(status as Exclude<FirmwareStatus, 'Idle'>);
+        // runs from a timer: a CSMS error here must not become an unhandled rejection
+        await this.firmwareStatusNotification(status as Exclude<FirmwareStatus, 'Idle'>)
+          .catch(e => this.log.warn(`FirmwareStatusNotification failed: ${e.message}`));
       },
       onInstalled: version => {
         this.bootOpts = { ...this.bootOpts, firmwareVersion: version };
@@ -205,6 +209,7 @@ export class OcppClient {
   private rejectConnectPromise: ((error: Error) => void) | null = null;
 
   public isConnected() { return this.connected; }
+  private isBootRefused() { return this.bootStatus != null && this.bootStatus !== 'Accepted'; }
   public getState() { return this.stationState; }
   public getStateAll() {
     return [...this.connectors.values()].map(c => ({
@@ -239,73 +244,56 @@ export class OcppClient {
   /* ===========================
    * Lifecycle
    * =========================== */
-  public async connect(): Promise<void> {
+  // Not async on purpose: callers get connectPromise itself, whose rejection is already
+  // handled below, so fire-and-forget callers cannot trigger an unhandled rejection.
+  public connect(): Promise<void> {
     if (this.connected) {
-      return;
+      return Promise.resolve();
     }
 
     if (this.connectPromise) {
       return this.connectPromise;
     }
 
-    this.connectPromise = new Promise<void>((resolve, reject) => {
+    const connectPromise = new Promise<void>((resolve, reject) => {
       this.resolveConnectPromise = resolve;
       this.rejectConnectPromise = reject;
     });
 
+    this.connectPromise = connectPromise;
+
     // avoid unhandled rejection when consumers do not await .connect()
-    this.connectPromise.catch(err => this.log.warn(`Connect rejected (unhandled): ${err.message}`));
+    connectPromise.catch(err => this.log.warn(`Connect failed: ${err.message}`));
 
     this.shouldReconnect = true;
     this.isShuttingDown = false;
+    this.bootStatus = null;
+    this.clearBootTimer();
     if (this.ws) {
       this.ws.removeAllListeners();
+      // closing a socket that is still connecting emits 'error', which throws without a listener
+      this.ws.on('error', () => undefined);
       this.ws.close();
     }
     const url = `${this.csmsBaseUrl.replace(/\/$/, '')}/${this.bootOpts.chargeBoxSerialNumber}`;
     this.log.info(`🔗 Connecting to ${url} (${this.chargerId})`);
 
-    this.ws = new WebSocket(url, ['ocpp1.6'], {
+    const ws = new WebSocket(url, ['ocpp1.6'], {
       headers: {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
         'Sec-WebSocket-Protocol': 'ocpp1.6'
       }
     });
+    this.ws = ws;
 
-    this.ws
-      .on('open', async () => {
+    ws
+      .on('open', () => {
         this.lastMessageAt = Date.now();
         this.log.info('✅ WS open');
-        this.connected = true;
         this.isReconnecting = false;
         this.reconnectAttempts = 0;
-        this.stationState = ConnectorState.Available;
-        this.startHeartbeat();
-
-        try {
-          const bootResult = await this.sendCall('BootNotification', { ...this.bootOpts });
-          const negotiatedInterval = typeof bootResult.interval === 'number' ? bootResult.interval : null;
-          if (negotiatedInterval) {
-            this.heartbeatPeriod = negotiatedInterval * 1000;
-            this.startHeartbeat();
-            this.log.info(`💓 Heartbeat negotiated → ${negotiatedInterval}s`);
-          }
-          await this.safeCall('StatusNotification', this.statusPayload(1, ConnectorState.Available));
-          if (this.resolveConnectPromise) {
-            this.resolveConnectPromise();
-          }
-        } catch (e: unknown) {
-          const msg = e instanceof Error ? e.message : String(e);
-          this.log.error(`❌ Boot failed: ${msg}`);
-          if (this.rejectConnectPromise) {
-            this.rejectConnectPromise(new Error(`Boot failed: ${msg}`));
-          }
-        } finally {
-          this.resolveConnectPromise = null;
-          this.rejectConnectPromise = null;
-          this.connectPromise = null;
-        }
+        void this.boot(ws);
       })
       .on('message', raw => {
         this.lastMessageAt = Date.now();
@@ -317,7 +305,7 @@ export class OcppClient {
       .on('close', code => {
         this.lastMessageAt = Date.now();
         this.log.warn(`⚠️ WS closed (${code})`);
-        if (!this.connected && this.rejectConnectPromise) {
+        if (this.rejectConnectPromise) {
           this.rejectConnectPromise(new Error(`WebSocket closed (${code})`));
         }
         this.connected = false;
@@ -335,7 +323,7 @@ export class OcppClient {
       .on('error', err => {
         this.lastMessageAt = Date.now();
         this.log.error(`❌ WS error: ${err.message}`);
-        if (!this.connected && this.rejectConnectPromise) {
+        if (this.rejectConnectPromise) {
           this.rejectConnectPromise(new Error(`WebSocket error (${err.message})`));
         }
         this.connected = false;
@@ -350,6 +338,61 @@ export class OcppClient {
           this.reconnect();
         }
       });
+
+    return connectPromise;
+  }
+
+  /** Sends BootNotification; the charger only counts as connected once the CSMS accepts it. */
+  private async boot(ws: WebSocket): Promise<void> {
+    let failure: string;
+    let retryMs = this.heartbeatPeriod;
+
+    try {
+      const result = await this.sendCall('BootNotification', { ...this.bootOpts });
+      if (this.ws !== ws) return;
+
+      const interval = typeof result.interval === 'number' && result.interval > 0 ? result.interval : null;
+      this.bootStatus = String(result.status);
+
+      if (this.bootStatus === 'Accepted') {
+        this.connected = true;
+        this.stationState = ConnectorState.Available;
+        if (interval) {
+          this.heartbeatPeriod = interval * 1000;
+          this.log.info(`💓 Heartbeat negotiated → ${interval}s`);
+        }
+        this.startHeartbeat();
+        await this.safeCall('StatusNotification', this.statusPayload(1, ConnectorState.Available));
+        if (this.ws === ws) this.settleConnect();
+        return;
+      }
+
+      if (interval) retryMs = interval * 1000;
+      failure = `BootNotification status ${this.bootStatus}`;
+    } catch (e: unknown) {
+      failure = e instanceof Error ? e.message : String(e);
+    }
+
+    if (this.ws !== ws) return;
+    if (this.bootStatus === 'Pending') {
+      this.log.warn(`⏳ Boot pending, retrying in ${retryMs}ms`);
+    } else {
+      this.log.error(`❌ Boot failed: ${failure}`);
+      this.settleConnect(new Error(`Boot failed: ${failure}`));
+    }
+
+    // OCPP 1.6: a charge point that was not accepted retries after the given interval
+    if (ws.readyState === WebSocket.OPEN && this.shouldReconnect) {
+      this.bootTimer = setTimeout(() => void this.boot(ws), retryMs);
+    }
+  }
+
+  private settleConnect(error?: Error): void {
+    if (error) this.rejectConnectPromise?.(error);
+    else this.resolveConnectPromise?.();
+    this.resolveConnectPromise = null;
+    this.rejectConnectPromise = null;
+    this.connectPromise = null;
   }
 
   public async disconnectWs() {
@@ -367,7 +410,7 @@ export class OcppClient {
     if (this.ws && this.ws.readyState === this.ws.OPEN) this.ws.close(1000);
     if (this.ws && this.ws.readyState === this.ws.CONNECTING) this.ws.terminate();
   }
-  public async reconnectWs() {
+  public reconnectWs(): Promise<void> {
     this.shouldReconnect = true;
     return this.connect();
   }
@@ -670,7 +713,7 @@ export class OcppClient {
         break;
 
       case 'RemoteStartTransaction':
-        this.handleRemoteStart(uniqueId, payload as { connectorId?: number; idTag: string });
+        await this.handleRemoteStart(uniqueId, payload as { connectorId?: number; idTag: string });
         break;
 
       case 'Reset': {
@@ -685,7 +728,7 @@ export class OcppClient {
 
 
       case 'RemoteStopTransaction':
-        this.handleRemoteStop(uniqueId, payload as { transactionId?: number; connectorId?: number });
+        await this.handleRemoteStop(uniqueId, payload as { transactionId?: number; connectorId?: number });
         break;
 
       case 'UnlockConnector':
@@ -720,7 +763,7 @@ export class OcppClient {
   private async handleRemoteStart(uniqueId: string, payload: { connectorId?: number; idTag: string }) {
     const connectorId = payload.connectorId ?? 1;
     const c = this.connectors.get(connectorId);
-    if (!c) {
+    if (!c || this.isBootRefused()) {
       this.sendCallResult(uniqueId, { status: 'Rejected' }, 'RemoteStartTransaction.CALLRESULT');
       return;
     }
@@ -738,22 +781,39 @@ export class OcppClient {
 
     this.sendCallResult(uniqueId, { status: 'Accepted' }, 'RemoteStartTransaction.CALLRESULT');
 
-    c.idTag = payload.idTag;
+    await this.beginTransaction(c, payload.idTag);
+  }
+
+  /** Runs Preparing -> StartTransaction -> Charging. Frees the connector and rethrows if the CSMS refuses. */
+  private async beginTransaction(c: Connector, idTag: string): Promise<void> {
+    c.idTag = idTag;
     c.state = ConnectorState.Preparing;
     this.stationState = ConnectorState.Preparing;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Preparing));
+    await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Preparing));
 
-    const startRes = await this.sendCall('StartTransaction', {
-      timestamp: new Date().toISOString(),
-      connectorId,
-      meterStart: c.meterValueWh,
-      idTag: payload.idTag
-    });
+    let startRes: OcppPayload;
+    try {
+      startRes = await this.sendCall('StartTransaction', {
+        timestamp: new Date().toISOString(),
+        connectorId: c.id,
+        meterStart: c.meterValueWh,
+        idTag
+      });
+    } catch (err: unknown) {
+      if (c.state === ConnectorState.Preparing) {
+        c.state = ConnectorState.Available;
+        if (this.connected) {
+          this.stationState = ConnectorState.Available;
+          await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Available));
+        }
+      }
+      throw err;
+    }
 
     c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
     c.state = ConnectorState.Charging;
     this.stationState = ConnectorState.Charging;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Charging));
+    await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Charging));
 
     if (c.transactionId != null) {
       this.startMeterLoop(c);
@@ -941,7 +1001,12 @@ export class OcppClient {
     }, this.heartbeatPeriod);
   }
 
+  private clearBootTimer() {
+    if (this.bootTimer) { clearTimeout(this.bootTimer); this.bootTimer = null; }
+  }
+
   private stopTimers() {
+    this.clearBootTimer();
     if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
     for (const c of this.connectors.values()) this.stopMeterLoop(c);
   }
@@ -964,23 +1029,7 @@ export class OcppClient {
     const authorizeStatus = await this.authorize(idTag);
     if (authorizeStatus !== 'Accepted') return { ok: false, reason: 'authorize_rejected' };
 
-    c.idTag = idTag;
-    c.state = ConnectorState.Preparing;
-    this.stationState = ConnectorState.Preparing;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Preparing));
-
-    const startRes = await this.sendCall('StartTransaction', {
-      timestamp: new Date().toISOString(),
-      connectorId,
-      meterStart: c.meterValueWh,
-      idTag
-    });
-
-    c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
-    c.state = ConnectorState.Charging;
-    this.stationState = ConnectorState.Charging;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Charging));
-    if (c.transactionId != null) this.startMeterLoop(c);
+    await this.beginTransaction(c, idTag);
     return { ok: true, transactionId: c.transactionId };
   }
 
@@ -1378,7 +1427,7 @@ export class OcppClient {
   public async applyRemoteStart(payload: { connectorId?: number; idTag: string }) {
     const connectorId = payload.connectorId ?? 1;
     const c = this.connectors.get(connectorId);
-    if (!c) {
+    if (!c || this.isBootRefused()) {
       return { status: 'Rejected' as const };
     }
     if (!this.canStartWithIdTag(c, payload.idTag)) {
@@ -1390,26 +1439,7 @@ export class OcppClient {
       return { status: 'Rejected' as const };
     }
 
-    c.idTag = payload.idTag;
-    c.state = ConnectorState.Preparing;
-    this.stationState = ConnectorState.Preparing;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Preparing));
-
-    const startRes = await this.sendCall('StartTransaction', {
-      timestamp: new Date().toISOString(),
-      connectorId,
-      meterStart: c.meterValueWh,
-      idTag: payload.idTag
-    });
-
-    c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
-    c.state = ConnectorState.Charging;
-    this.stationState = ConnectorState.Charging;
-    await this.safeCall('StatusNotification', this.statusPayload(connectorId, ConnectorState.Charging));
-
-    if (c.transactionId != null) {
-      this.startMeterLoop(c);
-    }
+    await this.beginTransaction(c, payload.idTag);
 
     return { status: 'Accepted' as const };
   }

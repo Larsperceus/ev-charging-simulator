@@ -86,8 +86,8 @@ export class Charger {
     }
   }
 
-  public async connect(): Promise<void> {
-    await this.client.connect();
+  public connect(): Promise<void> {
+    return this.client.connect();
   }
 
   public async shutdown(): Promise<void> {
@@ -98,8 +98,8 @@ export class Charger {
     await this.client.disconnectWs();
   }
 
-  public async reconnect(): Promise<void> {
-    await this.client.reconnectWs();
+  public reconnect(): Promise<void> {
+    return this.client.reconnectWs();
   }
 
   public isConnected(): boolean {

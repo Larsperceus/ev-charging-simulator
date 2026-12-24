@@ -350,6 +350,17 @@ expect(charger.messages({ action: 'StartTransaction', dir: 'send' })).toHaveLeng
 
 `waitForCall()` and `waitForMessage()` also match messages that already arrived, and hand out each message once: waiting twice waits for two messages. Use `clearMessages()` for a clean slate. On a timeout the error lists the messages that were exchanged.
 
+### Checking the CSMS against OCPP 1.6
+
+The charger checks every request and answer of the CSMS: missing and unknown fields, types, lengths, allowed values, and dates without a time zone. It carries on as well as it can, like a real charger, and remembers what was wrong:
+
+```typescript
+expect(charger.getProtocolViolations()).toEqual([]);
+// [{ kind: 'answer', action: 'BootNotification', problem: 'currentTime is missing', payload, ts }]
+```
+
+In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions outside OCPP 1.6, such as vendor extensions and the security extension, are not checked.
+
 ### Incidents
 
 ```typescript
@@ -629,6 +640,8 @@ test('only the left charger is charging', async ({ page, left, right }) => {
 ```
 
 When a test fails, the report contains the OCPP traffic of each charger as an attachment, with times and without passwords. Change this with `attachTraffic: 'always'` or `'never'`. Outside Playwright, `charger.transcript()` gives the same text.
+
+Pass `strict: true` to fail a test when [the CSMS breaks the rules of OCPP](#checking-the-csms-against-ocpp-16).
 
 The names are typed, so your editor completes them and a typo does not compile. Do not use the name of an existing fixture, such as `page`.
 

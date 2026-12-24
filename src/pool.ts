@@ -1,5 +1,6 @@
 import { loadChargersFromConfig, type Charger, type ChargerFleetLoadOptions, type ChargerProperties } from './charger.js';
 import { loadEvseConfig } from './evseConfig.js';
+import { formatViolation } from './ocppCompliance.js';
 
 /**
  * - `3`: that many chargers, EVSE-001 and up
@@ -164,6 +165,8 @@ export type FixtureOptions = PoolOptions & {
   connect?: boolean;
   /** When to attach the OCPP traffic to the Playwright report. Default 'on-failure'. */
   attachTraffic?: 'on-failure' | 'always' | 'never';
+  /** Fail the test when the CSMS sent something OCPP 1.6 does not allow. Default false. */
+  strict?: boolean;
 };
 
 export type Fixture<Value> = (context: {}, use: (value: Value) => Promise<void>, info?: FixtureInfo) => Promise<void>;
@@ -173,24 +176,33 @@ function fixture<Value>(
   create: (worker: PoolWorker) => Promise<Value & { connect(): Promise<void>; shutdown(): Promise<void> }>,
   chargersOf: (value: Value) => Iterable<Charger>,
   title: string,
-  { connect = true, attachTraffic = 'on-failure' }: FixtureOptions,
+  { connect = true, attachTraffic = 'on-failure', strict = false }: FixtureOptions,
 ): Fixture<Value> {
   // eslint-disable-next-line no-empty-pattern
   return async ({}, use, info) => {
     const value = await create({ parallelIndex: info?.parallelIndex ?? 0 });
     let completed = false;
+    let violations: string[] = [];
     try {
       if (connect) await value.connect();
       await use(value);
       completed = true;
     } finally {
       await value.shutdown();
-      const failed = !completed || info?.status !== info?.expectedStatus;
+      if (strict) {
+        violations = [...chargersOf(value)].flatMap(charger =>
+          charger.getProtocolViolations().map(violation => `${charger.evseId} ${formatViolation(violation)}`));
+      }
+      const failed = !completed || violations.length > 0 || info?.status !== info?.expectedStatus;
       if (info?.attach && (attachTraffic === 'always' || (failed && attachTraffic === 'on-failure'))) {
         const body = [...chargersOf(value)]
           .map(charger => `${charger.evseId}\n${charger.transcript() || 'No messages were exchanged.'}`).join('\n\n');
         await info.attach(`OCPP traffic ${title}`, { body, contentType: 'text/plain' });
       }
+    }
+    // Not in finally, where it would hide the error of the test itself
+    if (violations.length > 0) {
+      throw new Error(`The CSMS does not follow OCPP 1.6:\n${[...new Set(violations)].map(line => `- ${line}`).join('\n')}`);
     }
   };
 }

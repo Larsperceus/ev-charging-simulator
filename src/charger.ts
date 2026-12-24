@@ -7,6 +7,7 @@ import {
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
 import type { ChargerSimulator } from './simulation.js';
+import type { ProtocolViolation } from './ocppCompliance.js';
 import type { InstalledChargingProfile } from './smartCharging.js';
 import type { TrafficEvent } from './trafficBus.js';
 
@@ -218,6 +219,11 @@ export class Charger {
   /** The charging profiles set by the CSMS that are still installed; connectorId 0 is the station. */
   public getChargingProfiles(): InstalledChargingProfile[] {
     return this.client.getChargingProfiles();
+  }
+
+  /** What the CSMS sent that OCPP 1.6 does not allow, such as an answer without a required field. */
+  public getProtocolViolations(): ProtocolViolation[] {
+    return this.client.getProtocolViolations();
   }
 
   /** All OCPP traffic as text, one line per message. Also after `clearMessages()`; passwords are left out. */

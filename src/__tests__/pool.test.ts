@@ -172,6 +172,16 @@ describe('fixtures', () => {
     expect(await run({ status: 'failed', expectedStatus: 'passed' }, { attachTraffic: 'never' })).toEqual([]);
   });
 
+  it('fails a strict test when the CSMS breaks the rules', async () => {
+    const { url } = await csms(); // answers BootNotification without currentTime
+    const run = (strict: boolean, body = async () => {}) =>
+      chargerFixtures({ left: 'EV-1' }, { csmsUrl: url, strict }).left({}, body);
+    await run(false);
+    await expect(run(true)).rejects.toThrow(
+      'The CSMS does not follow OCPP 1.6:\n- EV-1 BootNotification answer: currentTime is missing. Received {"status":"Accepted","interval":60}');
+    await expect(run(true, async () => { throw new Error('the test itself'); })).rejects.toThrow('the test itself');
+  });
+
   const extended = test.extend<{ left: Charger; right: Charger; pool: ChargerPool }>({
     ...chargerFixtures({ left: 'A', right: 'B' }, { connect: false }),
     pool: poolFixture(3, { connect: false }),

@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import { logger } from './utils/logger.js';
 import { defaultConfiguration } from './ocppConfig.js';
 import { validateCsCall } from './ocppSchemas.js';
+import { checkAnswer, checkErrorCode, checkRequest, type ProtocolViolation } from './ocppCompliance.js';
 import {
   BrandProfile,
   filterConfigurationKeys,
@@ -203,6 +204,7 @@ type TransactionMessage = {
 };
 
 const MAX_QUEUED_MESSAGES = 1_000;
+const MAX_VIOLATIONS = 1_000;
 /** Keeps the answer to a GetCompositeSchedule for a very long duration within bounds. */
 const MAX_COMPOSITE_PERIODS = 1_000;
 
@@ -278,6 +280,7 @@ export class OcppClient {
   private meterAuto = true;
 
   public readonly messages = new MessageLog();
+  private violations: ProtocolViolation[] = [];
   public readonly simulate = new ChargerSimulator(this);
   private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
@@ -1608,6 +1611,22 @@ export class OcppClient {
       this.log.warn(`Failed to send CALLERROR: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  /** What the CSMS sent that OCPP 1.6 does not allow. The charger still handles it as well as it can. */
+  public getProtocolViolations(): ProtocolViolation[] {
+    return [...this.violations];
+  }
+
+  public clearProtocolViolations(): void {
+    this.violations = [];
+  }
+
+  private recordViolations(kind: ProtocolViolation['kind'], action: string | undefined, problems: string[], payload: unknown): void {
+    for (const problem of problems) {
+      if (this.violations.length >= MAX_VIOLATIONS) return;
+      this.violations.push({ ts: new Date().toISOString(), kind, action, problem, payload });
+    }
+  }
+
   private isValidFrame(raw: unknown): raw is OcppFrame {
     return Array.isArray(raw) && raw.length >= 3 && typeof raw[0] === 'number';
   }
@@ -1628,12 +1647,17 @@ export class OcppClient {
    * =========================== */
   private async handleIncoming(raw: string): Promise<void> {
     let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { this.log.error('❌ Bad JSON'); return; }
+    try { parsed = JSON.parse(raw); } catch {
+      this.log.error('❌ Bad JSON');
+      this.recordViolations('message', undefined, ['not valid JSON'], raw.slice(0, 1_000));
+      return;
+    }
     if (this.logTraffic) {
       this.log.info({ frame: parsed }, 'OCPP <-');
     }
     if (!this.isValidFrame(parsed)) {
       this.log.warn('⚠️ Invalid OCPP frame received');
+      this.recordViolations('message', undefined, ['not an OCPP message'], parsed);
       return;
     }
     const msg = parsed;
@@ -1656,6 +1680,7 @@ export class OcppClient {
       const payload: OcppPayload = msg[2];
       const pending = this.pending.get(uniqueId);
       if (pending) {
+        this.recordViolations('answer', pending.action, checkAnswer(pending.action, payload), payload);
         pending.resolve(payload);
         this.pending.delete(uniqueId);
       } else {
@@ -1671,6 +1696,7 @@ export class OcppClient {
       const errorDescription: string = msg[3];
       const pending = this.pending.get(uniqueId);
       if (pending) {
+        this.recordViolations('answer', pending.action, checkErrorCode(errorCode), msg);
         pending.reject(new Error(`${pending.action} failed: ${errorCode} ${errorDescription}`));
         this.pending.delete(uniqueId);
       } else {
@@ -1689,8 +1715,11 @@ export class OcppClient {
       if (typeof uniqueId === 'string') {
         this.sendCallError(uniqueId, 'FormationViolation', 'Invalid CALL frame');
       }
+      this.recordViolations('message', undefined, ['the message id and action must be text'], msg);
       return;
     }
+
+    this.recordViolations('request', action, checkRequest(action, payload), payload);
 
     const override = this.callOverrides.get(action);
     if (override && await this.applyOverride(override, uniqueId, payload)) return;

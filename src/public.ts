@@ -18,6 +18,8 @@ export { loadEvseConfig } from './evseConfig.js';
 export { ConnectorState, ChargePointErrorCode } from './ocppClient.js';
 export type { EvOptions } from './ev.js';
 export type { ChargingProfile, ChargingSchedule, ChargingSchedulePeriod, InstalledChargingProfile } from './smartCharging.js';
+export { formatViolation } from './ocppCompliance.js';
+export type { ProtocolViolation } from './ocppCompliance.js';
 export { SimulationError } from './simulation.js';
 export type { FaultCode, FaultOptions, OverheatingOptions } from './simulation.js';
 export type { MessageFilter, WaitOptions } from './messageLog.js';

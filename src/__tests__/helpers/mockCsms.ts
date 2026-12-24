@@ -81,6 +81,7 @@ export async function setup(
     of,
     pings: () => pings,
     drop: () => socket.terminate(),
+    sendRaw: (text: string) => socket.send(text),
     /** All reported statuses as "connector:status". */
     statuses: () => of('StatusNotification').map(s => `${s.connectorId}:${s.status}`),
     forget: () => { received.length = 0; },

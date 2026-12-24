@@ -73,3 +73,14 @@ jobs:
             exit 1
           fi
           echo "✅ No console.log or debugger statements found"
+
+  native:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Test the Rust load generator
+        run: cargo test --locked
+        working-directory: native

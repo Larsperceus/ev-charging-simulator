@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `withChargers()` in `ev-charging-simulator/playwright`: every charger is a typed Playwright fixture with its own name, as in `async ({ left, right }) => ...`. `chargerFixtures()` does the same for Vitest.
+- `native/`: the load test as a Rust program, for up to 100,000 chargers. Not part of the npm package.
 - `loadTest()`: many chargers at the same time from code or a JSON file, with ramp-up, response times per action, thresholds and a report.
 - A config file can be just a list of chargers or evseIds. New properties `keepMessages` and `meter.interval`.
 - Matchers for Playwright, Vitest and Jest: `toBeCharging()`, `toHaveStatus()`, `toHaveReceived()` and `toHaveSent()`.

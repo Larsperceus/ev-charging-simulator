@@ -641,6 +641,8 @@ await loadTest({
 
 The report has the response times per action, errors, violations of OCPP and sessions. All chargers run in one process: if this computer cannot keep up, `simulatorDelayMs` is high and the report warns that the response times are not reliable. Chargers remember only their last 100 messages here; change that with `keepMessages` in `defaults`.
 
+For tens of thousands of chargers, or on a Raspberry Pi, there is a [program in Rust](native/README.md) that runs the same JSON file with much less memory.
+
 ---
 
 ## Framework integration

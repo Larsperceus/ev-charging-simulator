@@ -1,18 +1,18 @@
 //! One charger: the same messages in the same order as the simulator of the npm package.
 
-use crate::{config::{ChargerConfig, Session}, connection::{self, Socket}, metrics::Metrics};
-use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use serde_json::{json, value::RawValue, Value};
+use crate::{config::{ChargerConfig, Session}, connection::{self, Socket, Target, Tls}, metrics::Metrics};
+use serde::{de::{IgnoredAny, SeqAccess, Visitor}, Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, SocketAddr},
+    fmt,
+    io::Write,
+    net::IpAddr,
     pin::pin,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, SystemTime},
 };
 use tokio::time::{sleep_until, timeout_at, Instant};
-use tokio_tungstenite::{tungstenite::Message, Connector as Tls};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const AFTER_FAILURE: Duration = Duration::from_secs(1);
@@ -22,7 +22,7 @@ const DEFAULT_TAG: &str = "LOCALTAG";
 pub struct Shared {
     pub session: Session,
     pub url: String,
-    pub addresses: HashMap<String, Vec<SocketAddr>>,
+    pub targets: HashMap<String, Target>,
     pub local_addresses: Vec<IpAddr>,
     pub tls: Tls,
     pub metrics: Metrics,
@@ -79,7 +79,26 @@ struct Charger<'a> {
     connecting_since: Option<Instant>,
 }
 
-fn now_text() -> String { humantime::format_rfc3339_millis(SystemTime::now()).to_string() }
+/// Without a list on the heap, as this is read for every message.
+#[derive(Default)]
+struct Frame<'a>([Option<&'a RawValue>; 4]);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Frame<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Parts;
+        impl<'de> Visitor<'de> for Parts {
+            type Value = Frame<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("an OCPP message") }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+                let mut frame = Frame::default();
+                for part in &mut frame.0 { *part = items.next_element()?; if part.is_none() { return Ok(frame); } }
+                while items.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(frame)
+            }
+        }
+        deserializer.deserialize_seq(Parts)
+    }
+}
 
 fn seconds(value: f64) -> Duration { Duration::from_secs_f64(value) }
 
@@ -100,7 +119,7 @@ pub async fn run(index: usize, config: ChargerConfig, shared: &Shared) {
         let until = if charger.has_transaction() { shared.finish } else { shared.end };
         let url = charger.config.url.as_deref().unwrap_or(&shared.url);
         // Boxed: connecting takes much more memory than being connected
-        let opening = Box::pin(connection::open(&charger.config, url, &shared.addresses[url], local, &shared.tls));
+        let opening = Box::pin(connection::open(&charger.config, &shared.targets[url], local, &shared.tls));
         let opened = timeout_at(until, opening).await;
         match opened {
             Err(_) => break,
@@ -110,7 +129,7 @@ pub async fn run(index: usize, config: ChargerConfig, shared: &Shared) {
                 let result = charger.talk(&mut socket).await;
                 shared.metrics.offline();
                 match result {
-                    Ok(()) => { let _ = tokio::time::timeout(AFTER_FAILURE, socket.close(None)).await; return; }
+                    Ok(()) => { let _ = tokio::time::timeout(AFTER_FAILURE, socket.close()).await; return; }
                     Err(problem) => charger.dropped(&problem),
                 }
                 if charger.booted { attempt = 0; }
@@ -170,6 +189,7 @@ impl Charger<'_> {
         self.queue.push_back((0, Step::Boot));
         // One timer for everything. It may go off too early, but setting it again for every message costs more.
         let mut timer = pin!(sleep_until(Instant::now()));
+        let mut answers = Vec::new();
         loop {
             let now = Instant::now();
             let next = self.plan(now);
@@ -177,27 +197,24 @@ impl Charger<'_> {
             if self.waiting.is_none() {
                 if let Some(request) = self.queue.pop_front() {
                     self.last_id += 1;
-                    let frame = format!("[2,\"{}\",\"{}\",{}]", self.last_id, request.1.action(), self.payload(request));
-                    self.waiting = Some((self.last_id, request, Instant::now()));
-                    timeout_at(now + REQUEST_TIMEOUT, socket.send(Message::text(frame))).await
+                    self.waiting = Some((self.last_id, request, now));
+                    let write = |out: &mut Vec<u8>| self.write(self.last_id, request, out);
+                    timeout_at(now + REQUEST_TIMEOUT, socket.send(write)).await
                         .map_err(|_| "the CSMS does not read".to_string())?.map_err(|e| e.to_string())?;
-                    continue;
                 }
+            }
+            if self.waiting.is_none() {
                 let done = if self.booted { self.connectors.iter().all(|c| matches!(c.phase, Phase::Idle { .. })) } else { !self.has_transaction() };
                 if now >= self.shared.end && done { return Ok(()); }
             }
             tokio::select! {
                 biased;
-                message = socket.next() => match message {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Some(answer) = self.receive(&text) {
-                            socket.send(Message::text(answer)).await.map_err(|e| e.to_string())?;
-                        }
+                received = socket.receive(|text| if let Some(answer) = self.receive(text) { answers.push(answer); }) => {
+                    received.map_err(|e| e.to_string())?;
+                    for answer in answers.drain(..) {
+                        socket.send(|out| out.extend_from_slice(answer.as_bytes())).await.map_err(|e| e.to_string())?;
                     }
-                    Some(Ok(Message::Close(_))) | None => return Err("closed by the CSMS".into()),
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(error.to_string()),
-                },
+                }
                 () = timer.as_mut() => {
                     if self.waiting.is_some_and(|(_, _, sent)| sent.elapsed() >= REQUEST_TIMEOUT) {
                         if let Some(request) = self.measured(Some("no answer in time")) { self.answered(request, None); }
@@ -250,65 +267,77 @@ impl Charger<'_> {
         next
     }
 
-    fn payload(&self, (id, step): Request) -> String {
-        let time = now_text();
-        if id == 0 {
-            return match step {
-                Step::Boot => {
-                    let boot = &self.config.boot;
-                    let or = |value: &Option<String>, other: &str| value.clone().unwrap_or_else(|| other.to_string());
-                    json!({
-                        "chargeBoxSerialNumber": or(&boot.charge_box_serial_number, &self.config.id),
-                        "chargePointModel": or(&boot.charge_point_model, "GenericModel"),
-                        "chargePointSerialNumber": or(&boot.charge_point_serial_number, &self.config.id),
-                        "chargePointVendor": or(&boot.charge_point_vendor, "GenericVendor"),
-                        "firmwareVersion": or(&boot.firmware_version, "1.0.0"),
-                    }).to_string()
-                }
-                Step::Status(status) => format!(r#"{{"connectorId":0,"errorCode":"NoError","status":"{status}","timestamp":"{time}"}}"#),
-                _ => "{}".into(),
-            };
-        }
-        let connector = &self.connectors[id - 1];
+    /// Adds the message for a request to `out`.
+    fn write(&self, message_id: u32, (id, step): Request, out: &mut Vec<u8>) {
+        let _ = write!(out, "[2,\"{message_id}\",\"{}\",", step.action());
+        // Writing to memory cannot fail
+        let _ = self.write_payload(id, step, out);
+        out.push(b']');
+    }
+
+    fn write_payload(&self, id: usize, step: Step, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let time = humantime::format_rfc3339_millis(SystemTime::now());
+        let connector = match step {
+            Step::Boot => {
+                let boot = &self.config.boot;
+                let or = |value: &Option<String>, other: &str| value.clone().unwrap_or_else(|| other.to_string());
+                return Ok(serde_json::to_writer(out, &json!({
+                    "chargeBoxSerialNumber": or(&boot.charge_box_serial_number, &self.config.id),
+                    "chargePointModel": or(&boot.charge_point_model, "GenericModel"),
+                    "chargePointSerialNumber": or(&boot.charge_point_serial_number, &self.config.id),
+                    "chargePointVendor": or(&boot.charge_point_vendor, "GenericVendor"),
+                    "firmwareVersion": or(&boot.firmware_version, "1.0.0"),
+                }))?);
+            }
+            Step::Heartbeat => return out.write_all(b"{}"),
+            Step::Status(status) => return write!(out, r#"{{"connectorId":{id},"errorCode":"NoError","status":"{status}","timestamp":"{time}"}}"#),
+            _ => &self.connectors[id - 1],
+        };
         let tags = &self.shared.session.id_tags;
-        let tag = || Value::from(if tags.is_empty() { DEFAULT_TAG } else { &tags[connector.tag % tags.len()] });
-        let transaction = match connector.phase {
-            Phase::Charging { transaction, .. } | Phase::Stopping { transaction, .. } => transaction,
-            _ => 0,
+        let tag = if tags.is_empty() { DEFAULT_TAG } else { &tags[connector.tag % tags.len()] };
+        let (transaction, stopped, problem) = match connector.phase {
+            Phase::Charging { transaction, .. } => (transaction, None, None),
+            Phase::Stopping { transaction, meter_stop, problem } => (transaction, Some(meter_stop), problem),
+            _ => (0, None, None),
         };
         match step {
-            Step::Authorize => format!(r#"{{"idTag":{}}}"#, tag()),
-            Step::Status(status) => format!(r#"{{"connectorId":{id},"errorCode":"NoError","status":"{status}","timestamp":"{time}"}}"#),
-            Step::Start => format!(r#"{{"connectorId":{id},"idTag":{},"meterStart":{},"timestamp":"{time}"}}"#, tag(), connector.wh as i64),
-            Step::Meter | Step::LastMeter => {
-                let (wh, context) = match connector.phase {
-                    Phase::Stopping { meter_stop, .. } => (meter_stop as f64, "Transaction.End"),
-                    _ => (connector.wh + self.config.watts * connector.since.elapsed().as_secs_f64() / 3600.0, "Sample.Periodic"),
-                };
-                format!(r#"{{"connectorId":{id},"transactionId":{transaction},"meterValue":[{{"timestamp":"{time}","sampledValue":[{{"value":"{:.3}","location":"Outlet","unit":"kWh","context":"{context}","measurand":"Energy.Active.Import.Register"}}]}}]}}"#, wh / 1000.0)
+            Step::Authorize => {
+                out.write_all(b"{\"idTag\":")?;
+                serde_json::to_writer(&mut *out, tag)?;
+                out.write_all(b"}")
+            }
+            Step::Start => {
+                write!(out, r#"{{"connectorId":{id},"meterStart":{},"timestamp":"{time}","idTag":"#, connector.wh as i64)?;
+                serde_json::to_writer(&mut *out, tag)?;
+                out.write_all(b"}")
             }
             Step::Stop => {
-                let (meter, reason) = match connector.phase {
-                    Phase::Stopping { meter_stop, problem, .. } => (meter_stop, if problem.is_some() { "DeAuthorized" } else { "Local" }),
-                    _ => (connector.wh as i64, "Local"),
-                };
-                format!(r#"{{"transactionId":{transaction},"idTag":{},"meterStop":{meter},"timestamp":"{time}","reason":"{reason}"}}"#, tag())
+                let reason = if problem.is_some() { "DeAuthorized" } else { "Local" };
+                write!(out, r#"{{"transactionId":{transaction},"meterStop":{},"timestamp":"{time}","reason":"{reason}","idTag":"#, stopped.unwrap_or(connector.wh as i64))?;
+                serde_json::to_writer(&mut *out, tag)?;
+                out.write_all(b"}")
             }
-            Step::Boot | Step::Heartbeat => "{}".into(),
+            _ => {
+                let (wh, context) = match stopped {
+                    Some(wh) => (wh, "Transaction.End"),
+                    None => ((connector.wh + self.config.watts * connector.since.elapsed().as_secs_f64() / 3600.0) as i64, "Sample.Periodic"),
+                };
+                write!(out, r#"{{"connectorId":{id},"transactionId":{transaction},"meterValue":[{{"timestamp":"{time}","sampledValue":[{{"value":"{}.{:03}","location":"Outlet","unit":"kWh","context":"{context}","measurand":"Energy.Active.Import.Register"}}]}}]}}"#, wh / 1000, wh % 1000)
+            }
         }
     }
 
     /// Handles a frame. Returns the answer when the CSMS asked something.
     fn receive(&mut self, text: &str) -> Option<String> {
-        let frame: Vec<&RawValue> = serde_json::from_str(text).ok()?;
-        let (kind, id) = (frame.first()?.get(), frame.get(1)?.get());
-        if kind == "2" { return Some(answer_to(id, frame.get(2)?.get().trim_matches('"'))); }
+        let Frame([Some(kind), Some(id), content, _]) = serde_json::from_str(text).ok()? else { return None };
+        let (kind, id) = (kind.get(), id.get());
+        if kind == "2" { return Some(answer_to(id, content?.get().trim_matches('"'))); }
         let expected = self.waiting?.0;
-        if id.trim_matches('"') != expected.to_string() { return None; } // an answer after its timeout
+        if id.trim_matches('"').parse() != Ok(expected) { return None; } // an answer after its timeout
         if kind == "3" {
             // Only a few answers matter, and most of the traffic is not one of them
             let answer = match self.waiting?.1.1 {
-                Step::Boot | Step::Authorize | Step::Start => match serde_json::from_str(frame.get(2)?.get()) {
+                Step::Boot | Step::Authorize | Step::Start => match serde_json::from_str(content?.get()) {
                     Ok(answer) => answer,
                     Err(_) => {
                         let request = self.measured(Some("the CSMS sent an answer that is not OCPP 1.6"))?;

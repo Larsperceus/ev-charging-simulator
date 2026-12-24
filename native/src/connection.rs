@@ -1,40 +1,84 @@
-//! Opening a WebSocket to the CSMS, with as little memory per connection as possible.
+//! Finding the CSMS and opening a connection to it.
 
-use crate::config::ChargerConfig;
-use std::{io, net::{IpAddr, SocketAddr}, time::Duration};
-use tokio::net::{TcpSocket, TcpStream};
-use tokio_tungstenite::{
-    client_async_with_config,
-    tungstenite::{client::IntoClientRequest, http::{HeaderValue, Uri}, protocol::WebSocketConfig, Error},
-    Connector, MaybeTlsStream, WebSocketStream,
-};
+use crate::{config::ChargerConfig, websocket::WebSocket};
+use std::{fmt::Write, io, net::{IpAddr, SocketAddr}, pin::Pin, task::{Context, Poll}, time::Duration};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::{TcpSocket, TcpStream}};
 
-pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocket<Stream>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Buffers of tungstenite are 128 KiB by default: far too much for 100,000 connections.
-pub fn small_buffers() -> WebSocketConfig {
-    WebSocketConfig::default().read_buffer_size(1024).write_buffer_size(0)
+pub enum Stream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Secure(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
-/// Looks a CSMS up once, instead of once per charger.
-pub async fn resolve(url: &str) -> Result<Vec<SocketAddr>, String> {
-    let uri: Uri = url.parse().map_err(|e| format!("Invalid csmsUrl \"{url}\": {e}"))?;
-    let port = match uri.scheme_str() {
-        Some("ws") => 80,
-        Some("wss") if cfg!(feature = "tls") => 443,
-        Some("wss") => return Err("This build has no support for wss://".into()),
+/// Calls the same function on whichever stream it is.
+macro_rules! on_stream {
+    ($self:ident, $stream:ident => $call:expr) => {
+        match $self.get_mut() {
+            Stream::Plain($stream) => { let $stream = Pin::new($stream); $call }
+            #[cfg(feature = "tls")]
+            Stream::Secure($stream) => { let $stream = Pin::new($stream.as_mut()); $call }
+        }
+    };
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buffer: &mut ReadBuf) -> Poll<io::Result<()>> { on_stream!(self, s => s.poll_read(cx, buffer)) }
+}
+impl AsyncWrite for Stream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, data: &[u8]) -> Poll<io::Result<usize>> { on_stream!(self, s => s.poll_write(cx, data)) }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> { on_stream!(self, s => s.poll_flush(cx)) }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> { on_stream!(self, s => s.poll_shutdown(cx)) }
+}
+
+/// A CSMS, looked up once instead of once per charger.
+pub struct Target {
+    secure: bool,
+    /// With the port, as in the URL.
+    host: String,
+    name: String,
+    path: String,
+    addresses: Vec<SocketAddr>,
+}
+
+fn parse(url: &str) -> Result<(Target, u16), String> {
+    let invalid = || format!("Invalid csmsUrl \"{url}\". Use for example \"ws://localhost:9000/ocpp1.6\"");
+    let (secure, rest) = match url.split_once("://") {
+        Some(("ws", rest)) => (false, rest),
+        Some(("wss", rest)) => (true, rest),
         _ => return Err(format!("csmsUrl must start with ws:// or wss://, not \"{url}\"")),
     };
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-    let found = tokio::net::lookup_host((host, uri.port_u16().unwrap_or(port))).await
-        .map_err(|e| format!("Cannot find {host}: {e}"))?;
-    Ok(found.collect())
+    if rest.contains('@') { return Err("Put the username and password in auth, not in csmsUrl".into()); }
+    if rest.contains(|c: char| c.is_whitespace() || c.is_control()) { return Err(invalid()); }
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // The colons in an IPv6 address such as [::1] are not the port
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, port.parse().map_err(|_| invalid())?),
+        _ => (host, if secure { 443 } else { 80 }),
+    };
+    let name = name.trim_matches(['[', ']']).to_string();
+    if name.is_empty() { return Err(invalid()); }
+    Ok((Target { secure, host: host.into(), name, path: path.trim_end_matches('/').into(), addresses: Vec::new() }, port))
+}
+
+pub async fn resolve(url: &str) -> Result<Target, String> {
+    let (mut target, port) = parse(url)?;
+    if target.secure && cfg!(not(feature = "tls")) { return Err("This build has no support for wss://".into()); }
+    target.addresses = tokio::net::lookup_host((target.name.as_str(), port)).await
+        .map_err(|e| format!("Cannot find {}: {e}", target.name))?.collect();
+    Ok(target)
 }
 
 #[cfg(feature = "tls")]
-pub fn tls() -> Result<Connector, String> {
+pub type Tls = tokio_rustls::TlsConnector;
+#[cfg(not(feature = "tls"))]
+pub type Tls = ();
+
+#[cfg(feature = "tls")]
+pub fn tls() -> Result<Tls, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     // The alternative for ring needs more tools to build, especially for a Raspberry Pi
@@ -43,10 +87,19 @@ pub fn tls() -> Result<Connector, String> {
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions().map_err(|e| e.to_string())?
         .with_root_certificates(roots).with_no_client_auth();
-    Ok(Connector::Rustls(config.into()))
+    Ok(std::sync::Arc::new(config).into())
 }
 #[cfg(not(feature = "tls"))]
-pub fn tls() -> Result<Connector, String> { Ok(Connector::Plain) }
+pub fn tls() -> Result<Tls, String> { Ok(()) }
+
+#[cfg(feature = "tls")]
+async fn secure(stream: TcpStream, target: &Target, tls: &Tls) -> Result<Stream, String> {
+    let name = rustls::pki_types::ServerName::try_from(target.name.clone()).map_err(|e| e.to_string())?;
+    let stream = tls.connect(name, stream).await.map_err(|e| describe(&e))?;
+    Ok(Stream::Secure(Box::new(stream)))
+}
+#[cfg(not(feature = "tls"))]
+async fn secure(_: TcpStream, _: &Target, (): &Tls) -> Result<Stream, String> { Err("This build has no support for wss://".into()) }
 
 async fn tcp(addresses: &[SocketAddr], local: Option<IpAddr>) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "the CSMS has no address of the same kind as localAddresses");
@@ -90,38 +143,39 @@ fn describe(error: &io::Error) -> String {
     }
 }
 
-fn describe_handshake(error: Error) -> String {
-    match error {
-        Error::Http(response) => format!("the CSMS answered with HTTP {}", response.status().as_u16()),
-        Error::Io(error) => describe(&error),
-        error => error.to_string(),
-    }
-}
-
-/// `tls` is only used for wss://.
-#[cfg_attr(not(feature = "tls"), allow(unused_variables))]
-pub async fn open(charger: &ChargerConfig, base: &str, addresses: &[SocketAddr], local: Option<IpAddr>, tls: &Connector) -> Result<Socket, String> {
-    let id: String = charger.id.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'@' | b'*' | b'+' | b'=' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect();
-    let mut request = format!("{}/{id}", base.trim_end_matches('/')).into_client_request().map_err(|e| e.to_string())?;
-    let headers = request.headers_mut();
-    headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_static("ocpp1.6"));
-    if let Some(auth) = &charger.auth {
-        let credentials = format!("{}:{}", auth.username.as_deref().unwrap_or(&charger.id), auth.password);
-        let value = format!("Basic {}", data_encoding::BASE64.encode(credentials.as_bytes()));
-        headers.insert("Authorization", value.parse().map_err(|_| "invalid credentials")?);
-    }
-    let connect = async {
-        let stream = tcp(addresses, local).await.map_err(|e| describe(&e))?;
-        #[cfg(feature = "tls")]
-        if base.starts_with("wss:") {
-            return tokio_tungstenite::client_async_tls_with_config(request, stream, Some(small_buffers()), Some(tls.clone())).await
-                .map(|(socket, _)| socket).map_err(describe_handshake);
+pub async fn open(charger: &ChargerConfig, target: &Target, local: Option<IpAddr>, tls: &Tls) -> Result<Socket, String> {
+    let mut path = format!("{}/", target.path);
+    for byte in charger.id.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'@' | b'*' | b'+' | b'=' => path.push(byte.into()),
+            _ => { let _ = write!(path, "%{byte:02X}"); }
         }
-        client_async_with_config(request, MaybeTlsStream::Plain(stream), Some(small_buffers())).await
-            .map(|(socket, _)| socket).map_err(describe_handshake)
+    }
+    let authorization = charger.auth.as_ref().map(|auth| {
+        let credentials = format!("{}:{}", auth.username.as_deref().unwrap_or(&charger.id), auth.password);
+        format!("Authorization: Basic {}\r\n", data_encoding::BASE64.encode(credentials.as_bytes()))
+    }).unwrap_or_default();
+    let connect = async {
+        let stream = tcp(&target.addresses, local).await.map_err(|e| describe(&e))?;
+        let stream = if target.secure { secure(stream, target, tls).await? } else { Stream::Plain(stream) };
+        WebSocket::connect(stream, &target.host, &path, &authorization).await
     };
     tokio::time::timeout(CONNECT_TIMEOUT, connect).await.map_err(|_| "no connection within 30 s".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_urls() {
+        for (url, name, port, path) in [
+            ("ws://csms:9000/ocpp1.6/", "csms", 9000, "/ocpp1.6"), ("wss://csms.example", "csms.example", 443, ""),
+            ("ws://[::1]:90/a/b", "::1", 90, "/a/b"), ("ws://[::1]", "::1", 80, ""),
+        ] {
+            let (target, found) = parse(url).unwrap();
+            assert_eq!((target.name.as_str(), found, target.path.as_str()), (name, port, path));
+        }
+        for url in ["http://csms", "csms:9000", "ws://", "ws://csms:x", "ws://a b", "ws://user:secret@csms", "ws://csms/a\r\nX: y"] { assert!(parse(url).is_err(), "{url}"); }
+    }
 }

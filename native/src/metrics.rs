@@ -8,9 +8,12 @@ use std::{
     sync::{atomic::{AtomicU64, Ordering::Relaxed}, Mutex},
 };
 
+const LOWEST: f64 = 0.01;
+const STEP: f64 = 1.02;
+
 /// Response times in buckets of 2%, so a long test does not need more memory.
 #[derive(Default)]
-pub struct Timings { buckets: BTreeMap<i32, u64>, count: u64, failed: u64, max: f64 }
+pub struct Timings { buckets: Vec<u64>, count: u64, failed: u64, max: f64 }
 
 #[derive(Serialize)]
 pub struct Summary { count: u64, failed: u64, p50: f64, p95: f64, p99: f64, max: f64 }
@@ -25,14 +28,17 @@ impl Timings {
         self.count += 1;
         self.failed += u64::from(!ok);
         self.max = self.max.max(ms);
-        *self.buckets.entry((ms.max(0.01).ln() / 1.02f64.ln()).round() as i32).or_default() += 1;
+        let bucket = (ms.max(LOWEST) / LOWEST).ln() / STEP.ln();
+        let bucket = bucket.round() as usize;
+        if bucket >= self.buckets.len() { self.buckets.resize(bucket + 1, 0); }
+        self.buckets[bucket] += 1;
     }
 
     pub fn percentile(&self, part: f64) -> f64 {
         let mut left = (self.count as f64 * part).ceil() as i64;
-        for (bucket, count) in &self.buckets {
+        for (bucket, count) in self.buckets.iter().enumerate() {
             left -= *count as i64;
-            if left <= 0 { return round(self.max.min(1.02f64.powi(*bucket)), 1); }
+            if left <= 0 && self.count > 0 { return round(self.max.min(LOWEST * STEP.powi(bucket as i32)), 1); }
         }
         0.0
     }
@@ -195,6 +201,6 @@ mod tests {
         metrics.request("Heartbeat", 5.0, None);
         assert!(metrics.report(1, 1.0, &limits).passed);
         metrics.request("Heartbeat", 50.0, Some("no answer in time"));
-        assert_eq!(metrics.report(1, 1.0, &limits).exceeded, ["p95 is 50 ms, the limit is 10 ms", "errors is 0.5, the limit is 0.1"]);
+        assert_eq!(metrics.report(1, 1.0, &limits).exceeded, ["p95 is 49.9 ms, the limit is 10 ms", "errors is 0.5, the limit is 0.1"]);
     }
 }

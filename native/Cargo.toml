@@ -9,18 +9,22 @@ publish = false
 [features]
 default = ["tls"]
 # wss://, with the certificates that the operating system trusts. Needs a C compiler to build.
-tls = ["dep:rustls", "dep:rustls-native-certs", "tokio-tungstenite/rustls-tls-native-roots"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-rustls"]
 
 [dependencies]
 data-encoding = "2"
 fastrand = "2"
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 humantime = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha1_smol = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio-tungstenite = "0.30"
 
 [target.'cfg(unix)'.dependencies]

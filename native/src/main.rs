@@ -4,6 +4,7 @@ mod charger;
 mod config;
 mod connection;
 mod metrics;
+mod websocket;
 
 use charger::Shared;
 use config::Config;
@@ -50,9 +51,9 @@ async fn progress(shared: Arc<Shared>, begin: Instant, total: usize) {
 
 async fn run(config: Config) -> Result<Report, String> {
     let total = config.chargers.len();
-    let mut addresses = HashMap::new();
+    let mut targets = HashMap::new();
     for url in config.chargers.iter().map(|c| c.url.as_ref().unwrap_or(&config.url)) {
-        if !addresses.contains_key(url) { addresses.insert(url.clone(), connection::resolve(url).await?); }
+        if !targets.contains_key(url) { targets.insert(url.clone(), connection::resolve(url).await?); }
     }
     let per_address = total / config.local_addresses.len().max(1);
     if per_address > CHARGERS_PER_ADDRESS {
@@ -62,7 +63,7 @@ async fn run(config: Config) -> Result<Report, String> {
     let after = |chargers: usize| begin + Duration::from_secs_f64(chargers as f64 / config.ramp_up);
     let end = after(total - 1) + config.duration;
     let shared = Arc::new(Shared {
-        session: config.session, url: config.url, addresses, local_addresses: config.local_addresses,
+        session: config.session, url: config.url, targets, local_addresses: config.local_addresses,
         tls: connection::tls()?, metrics: Metrics::default(), next_tag: AtomicUsize::new(0), end, finish: end + FINISH,
     });
     tokio::spawn(watch(shared.clone()));

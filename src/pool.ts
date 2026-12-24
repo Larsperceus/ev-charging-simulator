@@ -152,26 +152,45 @@ export class ChargerPool implements Iterable<Charger> {
 /** What Playwright tells about the worker that runs the test. */
 export type PoolWorker = { parallelIndex: number };
 
+/** The part of Playwright's TestInfo that is used here. Absent in Vitest, partly absent in a worker fixture. */
+type FixtureInfo = PoolWorker & {
+  status?: string;
+  expectedStatus?: string;
+  attach?(name: string, options: { body: string; contentType: string }): Promise<void>;
+};
+
 export type FixtureOptions = PoolOptions & {
   /** Set to false to connect in the test itself. Default true. */
   connect?: boolean;
+  /** When to attach the OCPP traffic to the Playwright report. Default 'on-failure'. */
+  attachTraffic?: 'on-failure' | 'always' | 'never';
 };
 
-export type Fixture<Value> = (context: {}, use: (value: Value) => Promise<void>, worker?: PoolWorker) => Promise<void>;
+export type Fixture<Value> = (context: {}, use: (value: Value) => Promise<void>, info?: FixtureInfo) => Promise<void>;
 
 /** Both frameworks read the parameters from the source text and require the first to be destructured. */
 function fixture<Value>(
   create: (worker: PoolWorker) => Promise<Value & { connect(): Promise<void>; shutdown(): Promise<void> }>,
-  connect: boolean,
+  chargersOf: (value: Value) => Iterable<Charger>,
+  title: string,
+  { connect = true, attachTraffic = 'on-failure' }: FixtureOptions,
 ): Fixture<Value> {
   // eslint-disable-next-line no-empty-pattern
-  return async ({}, use, worker) => {
-    const value = await create({ parallelIndex: worker?.parallelIndex ?? 0 });
+  return async ({}, use, info) => {
+    const value = await create({ parallelIndex: info?.parallelIndex ?? 0 });
+    let completed = false;
     try {
       if (connect) await value.connect();
       await use(value);
+      completed = true;
     } finally {
       await value.shutdown();
+      const failed = !completed || info?.status !== info?.expectedStatus;
+      if (info?.attach && (attachTraffic === 'always' || (failed && attachTraffic === 'on-failure'))) {
+        const body = [...chargersOf(value)]
+          .map(charger => `${charger.evseId}\n${charger.transcript() || 'No messages were exchanged.'}`).join('\n\n');
+        await info.attach(`OCPP traffic ${title}`, { body, contentType: 'text/plain' });
+      }
     }
   };
 }
@@ -182,9 +201,10 @@ function fixture<Value>(
  */
 export function poolFixture(
   source: PoolList | ((worker: PoolWorker) => PoolList),
-  { connect = true, ...options }: FixtureOptions = {},
+  options: FixtureOptions = {},
 ): Fixture<ChargerPool> {
-  return fixture(worker => createPool(typeof source === 'function' ? source(worker) : source, options), connect);
+  return fixture(
+    worker => createPool(typeof source === 'function' ? source(worker) : source, options), pool => pool, 'pool', options);
 }
 
 /**
@@ -193,12 +213,12 @@ export function poolFixture(
  */
 export function chargerFixtures<Name extends string>(
   source: NamedChargers<Name> | ((worker: PoolWorker) => NamedChargers<Name>),
-  { connect = true, ...options }: FixtureOptions = {},
+  options: FixtureOptions = {},
 ): Record<Name, Fixture<Charger>> {
   const read = (worker: PoolWorker) => (typeof source === 'function' ? source(worker) : source);
   const names = Object.keys(read({ parallelIndex: 0 })) as Name[];
   return Object.fromEntries(names.map(name => [name, fixture(async worker => {
     const pool = await createPool([namedEntry(name, read(worker)[name])], options);
     return pool.get(1);
-  }, connect)])) as Record<Name, Fixture<Charger>>;
+  }, charger => [charger], name, options)])) as Record<Name, Fixture<Charger>>;
 }

@@ -148,6 +148,30 @@ describe('fixtures', () => {
     expect(by('BootNotification')).toEqual(['W2-L']); // the charger that was not asked for stays offline
   });
 
+  it('attaches the traffic when a test failed', async () => {
+    const { url } = await csms();
+    const run = async (info: object, options = {}) => {
+      const attached: Array<{ name: string; body: string }> = [];
+      const { left } = chargerFixtures({ left: 'EV-1' }, { csmsUrl: url, ...options });
+      await left({}, async charger => {
+        await charger.localStart();
+        charger.clearMessages();
+        charger.getClient().messages.add({
+          ts: '', evseId: 'EV-1', dir: 'recv', msgType: 2, msgId: 'x', action: 'ChangeConfiguration', payload: { key: 'AuthorizationKey', value: 'top-secret' },
+        });
+      }, { parallelIndex: 0, attach: async (name, { body }) => { attached.push({ name, body }); }, ...info });
+      return attached;
+    };
+    const [{ name, body }] = await run({ status: 'failed', expectedStatus: 'passed' });
+    expect(name).toBe('OCPP traffic left');
+    expect(body).toMatch(/-> StartTransaction \{.*\n.*<- StartTransaction answer \{.*"transactionId":\d+/);
+    expect(body).not.toContain('top-secret');
+    expect(await run({ status: 'passed', expectedStatus: 'passed' })).toEqual([]);
+    expect(await run({ status: 'failed', expectedStatus: 'failed' })).toEqual([]); // test.fail()
+    expect(await run({ status: 'passed', expectedStatus: 'passed' }, { attachTraffic: 'always' })).toHaveLength(1);
+    expect(await run({ status: 'failed', expectedStatus: 'passed' }, { attachTraffic: 'never' })).toEqual([]);
+  });
+
   const extended = test.extend<{ left: Charger; right: Charger; pool: ChargerPool }>({
     ...chargerFixtures({ left: 'A', right: 'B' }, { connect: false }),
     pool: poolFixture(3, { connect: false }),

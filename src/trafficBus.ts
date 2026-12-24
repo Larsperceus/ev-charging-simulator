@@ -6,6 +6,8 @@ export type TrafficEvent = {
   dir: 'send' | 'recv';
   msgType: 2 | 3 | 4;
   action?: string;
+  /** Code and description of a CALLERROR. */
+  error?: string;
   msgId: string;
   payload: Record<string, unknown>;
 };

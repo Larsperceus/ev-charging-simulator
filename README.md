@@ -628,6 +628,8 @@ test('only the left charger is charging', async ({ page, left, right }) => {
 });
 ```
 
+When a test fails, the report contains the OCPP traffic of each charger as an attachment, with times and without passwords. Change this with `attachTraffic: 'always'` or `'never'`. Outside Playwright, `charger.transcript()` gives the same text.
+
 The names are typed, so your editor completes them and a typo does not compile. Do not use the name of an existing fixture, such as `page`.
 
 Playwright runs test files in parallel, and two chargers with the same id push each other off the CSMS. Give every worker its own ids:

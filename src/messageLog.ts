@@ -29,20 +29,27 @@ export async function waitUntil<T>(
 
 /** OCPP frames of a single charger, oldest first. */
 export class MessageLog {
+  /** Everything up to this position was cleared: no longer found, but still in the transcript. */
+  private start = 0;
   private entries: TrafficEvent[] = [];
+  /** The oldest messages are dropped beyond this number. */
+  public limit = MAX_MESSAGES;
   private claimed = new WeakSet<TrafficEvent>();
 
   public add(message: TrafficEvent): void {
     this.entries.push(message);
-    if (this.entries.length > MAX_MESSAGES) this.entries.shift();
+    if (this.entries.length > this.limit) {
+      this.entries.shift();
+      this.start = Math.max(0, this.start - 1);
+    }
   }
 
   public clear(): void {
-    this.entries = [];
+    this.start = this.entries.length;
   }
 
   public find(filter: MessageFilter = {}): TrafficEvent[] {
-    return this.entries.filter(m =>
+    return this.entries.slice(this.start).filter(m =>
       (filter.action === undefined || m.action === filter.action)
       && (filter.dir === undefined || m.dir === filter.dir)
       && (filter.where === undefined || filter.where(m)));
@@ -67,13 +74,34 @@ export class MessageLog {
   }
 
   public describe(limit = 20): string {
-    if (this.entries.length === 0) return 'No messages were exchanged.';
-    const lines = this.entries.slice(-limit).map(m => {
+    const entries = this.find();
+    if (entries.length === 0) return 'No messages were exchanged.';
+    const lines = entries.slice(-limit).map(m => {
       const kind = m.msgType === 2 ? m.action : m.msgType === 3 ? 'CALLRESULT' : 'CALLERROR';
       return `  ${m.dir === 'send' ? '->' : '<-'} ${kind} ${JSON.stringify(m.payload)}`;
     });
     return `Last ${lines.length} messages (-> charger to CSMS):\n${lines.join('\n')}`;
   }
+
+  /** One line per message with its time, also those from before clear(). Passwords are left out. */
+  public transcript(): string {
+    const actions = new Map<string, string>();
+    return this.entries.map(m => {
+      const reply = (dir: string) => `${dir}:${m.msgId}`;
+      let what = m.action ?? '';
+      if (m.msgType === 2) actions.set(reply(m.dir), what);
+      else {
+        what = actions.get(reply(m.dir === 'send' ? 'recv' : 'send')) ?? `#${m.msgId}`;
+        what = m.msgType === 3 ? `${what} answer` : `${what} ERROR ${m.error ?? ''}`;
+      }
+      return `${m.ts} ${m.dir === 'send' ? '->' : '<-'} ${what} ${JSON.stringify(withoutSecrets(m.payload))}`;
+    }).join('\n');
+  }
+}
+
+function withoutSecrets(payload: TrafficEvent['payload']): TrafficEvent['payload'] {
+  const isSecret = typeof payload?.key === 'string' && /authorizationkey|password/i.test(payload.key);
+  return isSecret && 'value' in payload ? { ...payload, value: '***' } : payload;
 }
 
 function describeFilter(filter: MessageFilter): string {

@@ -220,6 +220,11 @@ export class Charger {
     return this.client.getChargingProfiles();
   }
 
+  /** All OCPP traffic as text, one line per message. Also after `clearMessages()`; passwords are left out. */
+  public transcript(): string {
+    return this.client.messages.transcript();
+  }
+
   public clearMessages(): void {
     this.client.messages.clear();
   }

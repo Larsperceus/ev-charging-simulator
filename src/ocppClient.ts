@@ -224,6 +224,10 @@ type PendingRequest = {
   action: string;
 };
 
+function errorText([, , code, description]: CallErrorFrame): string {
+  return description ? `${code}: ${description}` : code;
+}
+
 export class OcppClient {
   private readonly log: ReturnType<typeof logger.child>;
   private readonly logTraffic = (process.env.LOG_OCPP_TRAFFIC ?? '').toLowerCase() === 'true';
@@ -1551,6 +1555,7 @@ export class OcppClient {
       action: isCall ? String(frame[2]) : undefined,
       msgId: frame[1],
       payload: isCall ? (frame as CallFrame)[3] : frame[0] === 4 ? (frame as CallErrorFrame)[4] : (frame as CallResultFrame)[2],
+      ...(frame[0] === 4 ? { error: errorText(frame) } : {}),
     });
   }
   private sendCall(action: string, payload: OcppPayload, timeoutMs = 15000): Promise<OcppPayload> {
@@ -1641,6 +1646,7 @@ export class OcppClient {
       action: isCall ? String(msg[2]) : undefined,
       msgId: msg[1],
       payload: isCall ? (msg as CallFrame)[3] : msg[0] === 4 ? (msg as CallErrorFrame)[4] : (msg as CallResultFrame)[2],
+      ...(msg[0] === 4 ? { error: errorText(msg) } : {}),
     });
     const type = msg[0];
 

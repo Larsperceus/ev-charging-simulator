@@ -19,7 +19,7 @@ describe('requirePlugIn and ConnectionTimeOut', () => {
     expect(t.of('StartTransaction')).toEqual([]);
     await t.charger.plugIn();
     await t.charger.waitForStatus('Charging');
-    expect(t.statuses()).toEqual(['1:Preparing', '1:Charging']);
+    await vi.waitFor(() => expect(t.statuses()).toEqual(['1:Preparing', '1:Charging']));
   });
 
   it('gives up without a transaction when nobody plugs in', async () => {

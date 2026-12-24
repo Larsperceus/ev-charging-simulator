@@ -1,3 +1,4 @@
+import type { FailureStep } from './security.js';
 import type { ChargePointErrorCode, ConnectorState, OcppClient, Phase, StopTransactionReason } from './ocppClient.js';
 
 export const NORMAL_TEMPERATURE = 25;
@@ -50,6 +51,11 @@ export class ChargerSimulator {
   /** The charger restarts by itself: it stops its transactions with reason Reboot and boots again. Resolves when it is back online. */
   public reboot({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
     return this.client.reboot(forMs);
+  }
+
+  /** Lets the next firmware download, signature check, installation or log upload fail, once or more often. */
+  public failNext(step: FailureStep, times = 1): void {
+    this.client.failNext(step, times);
   }
 
   /** Any OCPP error code. Ends a running transaction and leaves the connector Faulted. */

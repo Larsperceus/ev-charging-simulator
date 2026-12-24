@@ -29,6 +29,8 @@ export type FirmwareManagerOptions = {
   onStatus: (status: Exclude<FirmwareStatus, 'Idle'>) => Promise<void> | void;
   onInstalled: (version: string) => void;
   onVersionResolve: (location: string) => string;
+  /** Asked once per attempt whether this step has to fail. */
+  shouldFail?: (stage: 'download' | 'install') => boolean;
 };
 
 export class FirmwareManager {
@@ -50,6 +52,10 @@ export class FirmwareManager {
     return this.busy ? this.state : 'Idle';
   }
 
+  public getSchedule(): FirmwareSchedule {
+    return { ...this.schedule };
+  }
+
   public setSchedule(overrides: Partial<FirmwareSchedule>) {
     this.schedule = { ...this.schedule, ...overrides };
   }
@@ -66,12 +72,15 @@ export class FirmwareManager {
       : 0;
     let attemptsRemaining = maxRetries + 1;
 
+    const fails = (stage: 'download' | 'install') => job.failStage === stage || this.options.shouldFail?.(stage) === true;
+
     const runAttempt = () => {
       this.scheduleTransition(0, 'Downloading', async () => {
         await this.options.onStatus('Downloading');
 
-        this.scheduleTransition(schedule.downloadMs, job.failStage === 'download' ? 'DownloadFailed' : 'Downloaded', async () => {
-          if (job.failStage === 'download') {
+        const downloadFails = fails('download');
+        this.scheduleTransition(schedule.downloadMs, downloadFails ? 'DownloadFailed' : 'Downloaded', async () => {
+          if (downloadFails) {
             await this.options.onStatus('DownloadFailed');
             attemptsRemaining -= 1;
             if (attemptsRemaining > 0) {
@@ -87,8 +96,9 @@ export class FirmwareManager {
           this.scheduleTransition(0, 'Installing', async () => {
             await this.options.onStatus('Installing');
 
-            this.scheduleTransition(schedule.installMs, job.failStage === 'install' ? 'InstallationFailed' : 'Installed', async () => {
-              if (job.failStage === 'install') {
+            const installFails = fails('install');
+            this.scheduleTransition(schedule.installMs, installFails ? 'InstallationFailed' : 'Installed', async () => {
+              if (installFails) {
                 await this.options.onStatus('InstallationFailed');
                 attemptsRemaining -= 1;
                 if (attemptsRemaining > 0) {

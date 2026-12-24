@@ -8,6 +8,7 @@ import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
 import type { ChargerSimulator } from './simulation.js';
 import type { IdTagInfo } from './localList.js';
+import type { InstalledCertificates, SecurityEvent, SecurityOptions } from './security.js';
 import type { ProtocolViolation } from './ocppCompliance.js';
 import type { InstalledChargingProfile } from './smartCharging.js';
 import type { TrafficEvent } from './trafficBus.js';
@@ -16,6 +17,8 @@ const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
 
 export type ChargerProperties = EvseConfigEntry & {
   tls?: TlsOptions;
+  /** Turns on the security extension of OCPP 1.6. */
+  security?: boolean | SecurityOptions;
   /** How many messages to remember. Default 10000. */
   keepMessages?: number;
 };
@@ -113,6 +116,7 @@ export class Charger {
     this.client.requirePlugIn = properties.requirePlugIn === true;
     this.client.auth = properties.auth ?? null;
     this.client.tls = properties.tls ?? {};
+    if (properties.security) this.client.enableSecurity(properties.security === true ? {} : properties.security);
 
     if (properties.keepMessages !== undefined) this.client.messages.limit = Math.max(1, properties.keepMessages);
 
@@ -226,6 +230,26 @@ export class Charger {
   /** The cards the CSMS sent with SendLocalList. */
   public getLocalList(): { version: number; entries: Array<{ idTag: string; idTagInfo: IdTagInfo }> } {
     return this.client.getLocalList();
+  }
+
+  /** Reports a security event, such as TamperDetectionActivated. Waits for a connection when there is none. */
+  public securityEvent(type: string, techInfo?: string): void {
+    this.client.getSecurity().record(type, techInfo, true);
+  }
+
+  /** All security events so far, also the ones that OCPP does not send to the CSMS. */
+  public getSecurityLog(): SecurityEvent[] {
+    return this.client.getSecurity().getLog();
+  }
+
+  /** Has a new key signed by the CSMS. Resolves with its answer; the certificate itself comes later. */
+  public requestCertificate(): Promise<'Accepted' | 'Rejected'> {
+    return this.client.getSecurity().requestCertificate();
+  }
+
+  /** The certificates in the charger, as PEM. */
+  public getCertificates(): InstalledCertificates {
+    return this.client.getSecurity().getCertificates();
   }
 
   /** The charging profiles set by the CSMS that are still installed; connectorId 0 is the station. */

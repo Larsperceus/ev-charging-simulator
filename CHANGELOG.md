@@ -5,14 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - Unreleased
 
 ### Added
 - `events` in a load test: network loss, power loss or a reboot of part of the chargers, with the time they need to come back in the report and `thresholds.recovery`. Works with both engines.
 - Local authorization list: `SendLocalList` and `GetLocalListVersion`, for starting offline and with `LocalPreAuthorize`. The charger reports `LocalListConflict` when the CSMS contradicts its own list, and `getLocalList()` shows it. Available for the brands `generic` and `alfen`.
+- The security extension of OCPP 1.6 (edition 4), turned on with `security`: renewing the certificate of the charger, managing root certificates, changing `SecurityProfile`, security events, `SignedUpdateFirmware`, `GetLog` and `ExtendedTriggerMessage`. Off by default.
+- `charger.simulate.failNext()`: lets a firmware download, signature check, installation or log upload fail.
 - `charger.simulate.reboot()`: the charger restarts by itself and stops its transactions with reason `Reboot`.
 
 ### Fixed
+- `getProtocolViolations()` also checks the messages of the security extension.
+- The charger recognizes a card it remembers regardless of upper and lower case.
 - After a `Reset` the charger no longer tries to connect before its restart is over.
 
 ## [1.3.0] - 2026-12-24

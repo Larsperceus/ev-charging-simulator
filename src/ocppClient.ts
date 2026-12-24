@@ -5,7 +5,6 @@ import { validateCsCall } from './ocppSchemas.js';
 import { checkAnswer, checkErrorCode, checkRequest, type ProtocolViolation } from './ocppCompliance.js';
 import {
   BrandProfile,
-  filterConfigurationKeys,
   isActionAllowed,
   isConfigKeyAllowed
 } from './brandProfiles.js';
@@ -16,6 +15,7 @@ import { MessageLog, waitUntil, type WaitOptions } from './messageLog.js';
 import { ChargerSimulator, NORMAL_TEMPERATURE } from './simulation.js';
 import { Ev, type EvOptions } from './ev.js';
 import { LocalList, type SendLocalList } from './localList.js';
+import { SECURITY_ACTIONS, Security, securityConfiguration, type FailureStep, type SecurityOptions } from './security.js';
 import {
   ChargingProfiles, isValidProfile,
   type ChargingLimit, type ChargingProfile, type ChargingProfileFilter, type ChargingRateUnit,
@@ -117,7 +117,7 @@ export type AuthOptions = {
 /** For wss:// endpoints. Contents in PEM format, not paths. */
 export type TlsOptions = {
   /** Trusts a private CA or self-signed certificate. */
-  ca?: string | Buffer;
+  ca?: string | Buffer | string[];
   /** Client certificate and key (OCPP security profile 3). */
   cert?: string | Buffer;
   key?: string | Buffer;
@@ -214,10 +214,12 @@ const MAX_COMPOSITE_PERIODS = 1_000;
 const NUMERIC_KEYS = [
   'HeartbeatInterval', 'MeterValueSampleInterval', 'ClockAlignedDataInterval', 'ConnectionTimeOut', 'ResetRetries',
   'TransactionMessageAttempts', 'TransactionMessageRetryInterval', 'WebSocketPingInterval',
+  'CertSigningWaitMinimum', 'CertSigningRepeatTimes',
 ];
 const BOOLEAN_KEYS = [
   'StopTransactionOnEVSideDisconnect', 'StopTransactionOnInvalidId', 'UnlockConnectorOnEVSideDisconnect',
   'AuthorizeRemoteTxRequests', 'LocalAuthorizeOffline', 'LocalPreAuthorize', 'LocalAuthListEnabled', 'AllowOfflineTxForUnknownId',
+  'AllowCentralSystemTLSWildcards', 'AllowSecurityProfileDowngrade',
 ];
 
 type RemoteStartPayload = { connectorId?: number; idTag: string; chargingProfile?: ChargingProfile };
@@ -279,6 +281,9 @@ export class OcppClient {
   /** Accepted idTags with their expiry time, for starting without a connection. */
   private readonly authorizationCache = new Map<string, number>();
   private readonly localList = new LocalList();
+  /** Only with the security extension turned on. */
+  private security: Security | null = null;
+  private readonly failures = new Map<FailureStep, number>();
   private readonly callOverrides = new Map<string, CallOverride>();
   private readonly pauses = new Set<(elapsed: boolean) => void>();
   private cancelOffline: (() => void) | null = null;
@@ -348,7 +353,8 @@ export class OcppClient {
       onInstalled: version => {
         this.bootOpts = { ...this.bootOpts, firmwareVersion: version };
       },
-      onVersionResolve: location => this.resolveFirmwareVersion(location)
+      onVersionResolve: location => this.resolveFirmwareVersion(location),
+      shouldFail: stage => this.takeFailure(stage === 'download' ? 'firmwareDownload' : 'firmwareInstall')
     });
     for (let i = 1; i <= connectorCount; i++) {
       this.connectors.set(i, {
@@ -365,6 +371,59 @@ export class OcppClient {
         reservationTimer: null
       });
     }
+  }
+
+  /** Turns on the security extension of OCPP 1.6. To be called after setting `auth` and `tls`. */
+  public enableSecurity(options: SecurityOptions): void {
+    for (const { key, readonly, value } of securityConfiguration) this.configuration.set(key, { readonly, value });
+    this.security = new Security({
+      chargerId: this.chargerId,
+      serialNumber: this.bootOpts.chargePointSerialNumber,
+      csmsUrl: this.csmsBaseUrl,
+      tls: this.tls,
+      rebootsAfterFirmware: this.brandProfile?.firmware?.rebootAfterInstall ?? true,
+      now: () => this.now(),
+      isConnected: () => this.connected,
+      password: () => this.auth?.password,
+      config: key => this.getConfigurationValue(key) ?? '',
+      setConfig: (key, value) => { this.configuration.get(key)!.value = value; },
+      call: (action, payload) => this.sendCall(action, payload, 8_000),
+      pause: (ms, onStart) => this.pause(ms, onStart),
+      reconnectSoon: () => this.reconnectSoon(),
+      reboot: () => this.reboot(this.rebootDelayMs),
+      isCharging: () => [...this.connectors.values()].some(c => c.transactionId != null),
+      firmwareTimings: () => this.firmwareManager.getSchedule(),
+      installFirmware: location => {
+        this.bootOpts = { ...this.bootOpts, firmwareVersion: this.resolveFirmwareVersion(location) };
+      },
+      takeFailure: step => this.takeFailure(step),
+      trigger: payload => {
+        const { status, send } = this.planTrigger(payload);
+        return { status, then: () => send?.().catch(() => undefined) };
+      },
+      warn: message => this.log.warn(message),
+    }, options);
+  }
+
+  public getSecurity(): Security {
+    if (!this.security) throw new Error('The security extension is off. Turn it on with security: true');
+    return this.security;
+  }
+
+  public failNext(step: FailureStep, times: number): void {
+    this.failures.set(step, times);
+  }
+
+  private takeFailure(step: FailureStep): boolean {
+    const left = this.failures.get(step) ?? 0;
+    if (left > 0) this.failures.set(step, left - 1);
+    return left > 0;
+  }
+
+  /** After the answer that is about to be sent. */
+  private reconnectSoon(): void {
+    const ws = this.ws;
+    setTimeout(() => { if (this.ws === ws && ws?.readyState === WebSocket.OPEN) ws.close(1000); }, 50);
   }
 
   private clearReservation(connector: Connector) {
@@ -526,6 +585,7 @@ export class OcppClient {
   public losePower(forMs = 0): Promise<void> {
     const states = this.connectorStates();
     this.powered = false;
+    this.security?.restarting(null);
     this.goOffline();
     this.cutOffTransactions('PowerLoss', states);
     return this.returnOnline(forMs);
@@ -692,6 +752,7 @@ export class OcppClient {
   public setClock(date: Date): void {
     if (Number.isNaN(date.getTime())) throw new RangeError('Invalid date');
     this.clockOffsetMs = date.getTime() - Date.now();
+    this.security?.record('SettingSystemTime');
     if (this.alignedTimer) this.scheduleAlignedValues();
     void this.applyChargingLimits();
   }
@@ -1239,7 +1300,8 @@ export class OcppClient {
       this.ws.on('error', () => undefined);
       this.ws.close();
     }
-    const url = `${this.csmsBaseUrl.replace(/\/$/, '')}/${this.bootOpts.chargeBoxSerialNumber}`;
+    const { url: baseUrl, sendsPassword, tls } = this.security?.connection() ?? { url: this.csmsBaseUrl, sendsPassword: true, tls: this.tls };
+    const url = `${baseUrl.replace(/\/$/, '')}/${this.bootOpts.chargeBoxSerialNumber}`;
     this.log.info(`🔗 Connecting to ${url} (${this.chargerId})`);
 
     const ws = new WebSocket(url, ['ocpp1.6'], {
@@ -1247,16 +1309,19 @@ export class OcppClient {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
         'Sec-WebSocket-Protocol': 'ocpp1.6',
-        ...(this.auth ? { Authorization: this.basicAuthHeader(this.auth) } : {})
+        ...(this.auth && sendsPassword ? { Authorization: this.basicAuthHeader(this.auth) } : {})
       },
-      ...this.tls
+      ...tls
     });
     this.ws = ws;
+    let opened = false;
 
     ws
       .on('open', () => {
         this.lastMessageAt = Date.now();
         this.log.info('✅ WS open');
+        opened = true;
+        this.security?.connectionOpened();
         this.isReconnecting = false;
         this.reconnectAttempts = 0;
         this.startPinging();
@@ -1290,6 +1355,7 @@ export class OcppClient {
       .on('error', err => {
         this.lastMessageAt = Date.now();
         this.log.error(`❌ WS error: ${err.message}`);
+        if (!opened) this.security?.connectionFailed(err);
         if (this.rejectConnectPromise) {
           this.rejectConnectPromise(new Error(`WebSocket error (${err.message})`));
         }
@@ -1336,6 +1402,7 @@ export class OcppClient {
         }
         this.startHeartbeat();
         await this.syncAfterBoot();
+        void this.security?.deliver();
         if (this.ws === ws) this.settleConnect();
         return;
       }
@@ -1544,6 +1611,7 @@ export class OcppClient {
 
     this.connected = false;
     this.powered = false;
+    this.security?.restarting(`${type} reset`);
     this.cutOffTransactions('HardReset', statesBeforeReboot);
 
     // Wait to simulate power cycle / restart
@@ -1700,6 +1768,7 @@ export class OcppClient {
     try { parsed = JSON.parse(raw); } catch {
       this.log.error('❌ Bad JSON');
       this.recordViolations('message', undefined, ['not valid JSON'], raw.slice(0, 1_000));
+      this.security?.record('InvalidMessages', 'not valid JSON');
       return;
     }
     if (this.logTraffic) {
@@ -1708,6 +1777,7 @@ export class OcppClient {
     if (!this.isValidFrame(parsed)) {
       this.log.warn('⚠️ Invalid OCPP frame received');
       this.recordViolations('message', undefined, ['not an OCPP message'], parsed);
+      this.security?.record('InvalidMessages', 'not an OCPP message');
       return;
     }
     const msg = parsed;
@@ -1774,7 +1844,20 @@ export class OcppClient {
     const override = this.callOverrides.get(action);
     if (override && await this.applyOverride(override, uniqueId, payload)) return;
 
-    if (!isActionAllowed(this.brandProfile, action)) {
+    if (this.security && SECURITY_ACTIONS.includes(action)) {
+      const problem = checkRequest(action, payload).find(text => !/is not part of OCPP 1\.6$|^requestedMessage must be one of/.test(text));
+      if (problem) {
+        this.sendCallError(uniqueId, 'FormationViolation', problem);
+        return;
+      }
+      const { then, ...answer } = this.security.handle(action, payload);
+      this.sendCallResult(uniqueId, answer, `${action}.CALLRESULT`);
+      void then?.();
+      return;
+    }
+
+    // With the extension, firmware must be signed
+    if (!isActionAllowed(this.brandProfile, action) || (this.security && action === 'UpdateFirmware')) {
       this.sendCallError(uniqueId, 'NotSupported', `Action not supported: ${action}`);
       return;
     }
@@ -2703,13 +2786,17 @@ export class OcppClient {
     return null;
   }
 
+  private isKeyVisible(key: string): boolean {
+    return isConfigKeyAllowed(this.brandProfile, key) || (this.security !== null && securityConfiguration.some(item => item.key === key));
+  }
+
   public applyGetConfiguration(payload: { key?: string[] }) {
     const keys = Array.isArray(payload?.key) ? payload.key : undefined;
     const configurationKey = [] as Array<{ key: string; readonly: boolean; value?: string }>;
     const unknownKey: string[] = [];
 
     if (keys && keys.length > 0) {
-      const filtered = filterConfigurationKeys(this.brandProfile, keys);
+      const filtered = keys.filter(key => this.isKeyVisible(key));
       for (const key of filtered) {
         const cfg = this.configuration.get(key);
         if (key === 'AuthorizationKey') configurationKey.push({ key, readonly: false }); // write-only
@@ -2721,7 +2808,7 @@ export class OcppClient {
       }
     } else {
       const allKeys = [...this.configuration.keys()];
-      const filtered = filterConfigurationKeys(this.brandProfile, allKeys);
+      const filtered = allKeys.filter(key => this.isKeyVisible(key));
       for (const key of filtered) {
         const cfg = this.configuration.get(key);
         if (!cfg) continue;
@@ -2754,13 +2841,16 @@ export class OcppClient {
     if (key === 'AuthorizationKey') {
       if (value.length < 16 || value.length > 40) return { status: 'Rejected' as const };
       this.auth = { ...this.auth, password: value };
-      // The new password is used from the next connection on, so make one after answering
-      const ws = this.ws;
-      setTimeout(() => { if (this.ws === ws && ws?.readyState === WebSocket.OPEN) ws.close(1000); }, 50);
+      this.security?.record('ReconfigurationOfSecurityParameters', 'AuthorizationKey');
+      this.reconnectSoon(); // the new password is used from the next connection on
       return { status: 'Accepted' as const };
     }
 
-    if (!isConfigKeyAllowed(this.brandProfile, key)) {
+    if (key === 'SecurityProfile' && this.security) {
+      return { status: this.security.changeProfile(value) };
+    }
+
+    if (!this.isKeyVisible(key)) {
       return { status: 'Rejected' as const };
     }
     const cfg = this.configuration.get(key);
@@ -2992,7 +3082,7 @@ export class OcppClient {
       this.pendingDiagnostics += 1;
       setTimeout(() => {
         this.pendingDiagnostics -= 1;
-        this.diagnosticsStatusNotification('Uploaded').catch(e => {
+        this.diagnosticsStatusNotification(this.takeFailure('logUpload') ? 'UploadFailed' : 'Uploaded').catch(e => {
           this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`);
         });
       }, retryIntervalMs);
@@ -3000,7 +3090,7 @@ export class OcppClient {
       this.pendingDiagnostics += 1;
       setTimeout(() => {
         this.pendingDiagnostics -= 1;
-        this.diagnosticsStatusNotification('Uploaded').catch(e => {
+        this.diagnosticsStatusNotification(this.takeFailure('logUpload') ? 'UploadFailed' : 'Uploaded').catch(e => {
           this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`);
         });
       }, 250);

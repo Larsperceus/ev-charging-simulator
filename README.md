@@ -51,6 +51,7 @@ type ChargerProperties = {
   meter?: MeterOptions;     // see "Predictable metering"
   auth?: { password: string; username?: string }; // see "Security"
   tls?: { ca?; cert?; key?; rejectUnauthorized? }; // see "Security"
+  security?: boolean | SecurityOptions;            // see "Security extension"
   requirePlugIn?: boolean;  // a start waits for plugIn(), see "Starting without a car"
 };
 
@@ -385,7 +386,7 @@ expect(charger.getProtocolViolations()).toEqual([]);
 // [{ kind: 'answer', action: 'BootNotification', problem: 'currentTime is missing', payload, ts }]
 ```
 
-In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions outside OCPP 1.6, such as vendor extensions and the security extension, are not checked.
+In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions of a vendor's own are not checked.
 
 ### Incidents
 
@@ -403,6 +404,7 @@ await charger.simulate.evResumes();
 await charger.simulate.evDisconnects();                       // StopTransaction (EVDisconnected)
 await charger.simulate.phaseLoss('L2');                       // three-phase: UnderVoltage, continues on L1 and L3
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
+charger.simulate.failNext('firmwareDownload', 2);             // the next 2 fail; also 'firmwareInstall' and 'logUpload'
 ```
 
 `powerLoss()`, `networkLoss()` and `reboot()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
@@ -430,6 +432,49 @@ new Charger({
 - Add `cert` and `key` to `tls` for a client certificate (security profile 3).
 - When the CSMS changes `AuthorizationKey` (16 to 40 characters), the charger reconnects with the new password. The key cannot be read back, but it is visible in `messages()` and the traffic log.
 - The standalone server uses `auth` from `evse-config.json`, or else the environment variable `CSMS_PASSWORD` for all chargers. Set `NODE_EXTRA_CA_CERTS` for a private CA.
+
+### Security extension
+
+OCPP 1.6 has an official extension ("Improved security for OCPP 1.6-J") with certificates, security events, signed firmware and logs. Turn it on per charger:
+
+```typescript
+const charger = new Charger({
+  evseId: 'EV-001',
+  csmsUrl: 'wss://csms.example.com/ocpp1.6',
+  tls: { ca: readFileSync('ca.pem'), cert: readFileSync('ev-001.pem'), key: readFileSync('ev-001.key') },
+  security: { cpoName: 'My Operator', manufacturerCa: readFileSync('manufacturer.pem') },   // or just true
+});
+```
+
+It is off by default, because the charger then sends events at every start and refuses `UpdateFirmware`: only signed firmware is allowed. It is not available in the native engine of the load test.
+
+**Certificates.** The CSMS can manage them with `InstallCertificate`, `GetInstalledCertificateIds`, `DeleteCertificate` and `ExtendedTriggerMessage` (`SignChargePointCertificate`), or you start a renewal yourself:
+
+```typescript
+await charger.requestCertificate();                    // sends SignCertificate with a new key
+await charger.waitForCall('CertificateSigned');        // checked, and used from a new connection on
+charger.getCertificates();                             // { chargePoint, centralSystem, manufacturer } as PEM
+
+charger.setClock(new Date('2040-01-01'));              // now certificates have expired
+```
+
+- The charger answers `Rejected` and reports `InvalidChargePointCertificate` when a certificate has expired, belongs to another key or charger, or is not signed by an installed root. `techInfo` tells which. The common name must be the `chargePointSerialNumber`.
+- If the CSMS does not accept the new certificate, the charger goes back to the old one and reports `DiscardedRenewedClientCertificate`.
+- Without an answer it asks again after `CertSigningWaitMinimum` seconds, `CertSigningRepeatTimes` times, doubling the pause.
+- A wrong or expired certificate of the CSMS stops the connection. The charger reports `InvalidCentralSystemCertificate` once it is connected again.
+
+**Security profile.** The CSMS can raise `SecurityProfile` when the password or certificates for it are present. The charger then reconnects, with `wss` from profile 2 on, and returns to the old profile if that fails. Use `security.csmsUrls`, such as `{ 2: 'wss://csms.example.com:8443/ocpp1.6' }`, if your CSMS has another address or port per profile.
+
+**Events.** They are sent in order, and wait while the charger is offline:
+
+```typescript
+charger.securityEvent('TamperDetectionActivated', 'front door');
+charger.getSecurityLog();                              // also the events that OCPP does not send, such as InvalidMessages
+```
+
+**Signed firmware and logs.** `SignedUpdateFirmware` and `GetLog` go through all their statuses, with the times, retries and cancelling of the request. Nothing is really downloaded or uploaded, so the signature itself is not checked, but the signing certificate is. Let a step fail with `charger.simulate.failNext('firmwareSignature')`.
+
+To let the charger give an answer it would not give by itself, such as `RevokedCertificate`, use [`onCall()`](#misbehaving-chargers).
 
 ### Starting without a car
 
@@ -705,7 +750,7 @@ const report = await loadTest('./load-test.json', { engine: 'native' });
 | | `node` | `native` |
 |---|---|---|
 | Default for | `loadTest()` | the command line |
-| Your own `scenario`, `tls` and `meter` | yes | no |
+| Your own `scenario`, `tls`, `security` and `meter` | yes | no |
 | Checks the CSMS against OCPP 1.6 | yes | no |
 | Requests from the CSMS, such as `RemoteStartTransaction` | carried out | refused |
 | `localAddresses`, needed above about 10,000 chargers | no | yes |

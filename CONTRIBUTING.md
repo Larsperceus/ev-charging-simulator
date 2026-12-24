@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This document outlines the developm
 
 ### Prerequisites
 
-- Node.js 18+ (verify with `node --version`)
+- Node.js 20+ (verify with `node --version`)
 - npm 9+ (verify with `npm --version`)
 - Git
 
@@ -15,7 +15,7 @@ Thank you for your interest in contributing! This document outlines the developm
 ```bash
 # Clone the repository
 git clone https://github.com/your-org/ev-charging-simulator.git
-cd ev-charging-simulator/charger-service
+cd ev-charging-simulator
 
 # Install dependencies
 npm install
@@ -134,7 +134,7 @@ npm run test:coverage
 
 Every push and PR runs:
 
-1. **Test workflow** — Tests on Node 18, 20, 22
+1. **Test workflow** — Tests on Node 20 and 22
 2. **Security scan** — Dependency audit, Trivy scan
 3. **Release quality** — Validates version, README, structure
 4. **Type checking** — Full TypeScript verification
@@ -208,7 +208,7 @@ public async connect(): Promise<void> {
 
 - Ensure you're on the same Node version (check `.github/workflows/test.yml`)
 - Clear node_modules: `rm -rf node_modules && npm install`
-- Clear TypeScript cache: `npm run build -- --clean`
+- Rebuild from scratch: `rm -rf dist && npm run build`
 
 ### Cannot push to main
 

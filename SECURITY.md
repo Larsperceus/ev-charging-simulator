@@ -44,7 +44,7 @@ We aim to respond within **48 hours** and release a patch within **7 days**.
 - **Weekly automated scans** via `npm audit`
 - **Container scanning** via Trivy
 - No hardcoded secrets in code
-- All dependencies pinned to specific versions
+- Dependency versions locked in `package-lock.json`
 
 Check security status: [GitHub Security Tab](https://github.com/larsperceus/ev-charging-simulator/security)
 
@@ -52,83 +52,23 @@ Check security status: [GitHub Security Tab](https://github.com/larsperceus/ev-c
 
 ## Best Practices for Users
 
-### 1. Protect CSMS Credentials
+### 1. Keep Credentials Out of the Code
 
 ```typescript
-// ❌ Don't do this
 const charger = new Charger({
-  csmsUrl: 'ws://csms.production.com',
-  chargePointId: process.env.CHARGER_ID,
-  password: 'hardcoded-password' // Never!
-});
-
-// ✅ Do this
-const charger = new Charger({
-  csmsUrl: process.env.CSMS_URL || 'ws://localhost:9000',
-  chargePointId: process.env.CHARGER_ID,
-  password: process.env.CHARGER_PASSWORD,
+  evseId: 'EV-001',
+  csmsUrl: process.env.CSMS_URL, // wss:// for anything but a local CSMS
+  auth: { password: process.env.CHARGER_PASSWORD! },
 });
 ```
 
-### 2. Use Environment Variables
+### 2. Protect the HTTP API of the Standalone Server
 
-```bash
-# .env (never commit this)
-CSMS_URL=ws://csms.example.com
-CHARGER_PASSWORD=your-secret-password
-NODE_ENV=production
-```
+- By default the server only listens on `127.0.0.1`. The Docker image and ACE compatibility mode listen on all interfaces.
+- When you open it with `HOST=0.0.0.0`, set `API_SECRET` as well. Every request that changes something then needs `Authorization: Bearer <secret>`.
+- `GET` requests and the traffic WebSocket (`/ws/traffic`) stay readable without the secret, so do not expose the server to the internet.
 
-```typescript
-import dotenv from 'dotenv';
-dotenv.config();
-
-const chargers = loadChargersFromConfig(process.env.CONFIG_PATH || './config.json');
-```
-
-### 3. Use HTTPS/WSS in Production
-
-```typescript
-// ✅ Production
-const charger = new Charger({
-  csmsUrl: 'wss://csms.example.com', // wss not ws
-  chargePointId: 'OCPP-001',
-});
-
-// ❌ Development only
-const charger = new Charger({
-  csmsUrl: 'ws://localhost:9000', // ws only for local
-});
-```
-
-### 4. Implement Authentication
-
-```typescript
-// Add authentication to your HTTP API
-import basicAuth from 'express-basic-auth';
-
-app.use(basicAuth({
-  users: { 'admin': process.env.API_PASSWORD },
-  challenge: true,
-}));
-
-// Now: curl http://admin:password@localhost:3000/health
-```
-
-### 5. Rate Limiting
-
-```typescript
-import rateLimit from 'express-rate-limit';
-
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
-});
-
-app.use('/api/', limiter);
-```
-
-### 6. Validate Configuration Files
+### 3. Validate Configuration Files
 
 ```typescript
 // ❌ Don't load untrusted JSON
@@ -144,7 +84,7 @@ if (!validate(config)) {
 }
 ```
 
-### 7. Monitor Logs
+### 4. Monitor Logs
 
 ```typescript
 // Watch for suspicious patterns
@@ -154,19 +94,6 @@ if (!validate(config)) {
 - Unexpected errors
 
 // Example: Alert on 10+ connection failures in 5 minutes
-```
-
-### 8. Use Connection Timeouts
-
-```typescript
-const charger = new Charger({
-  evseId: 'OCPP-001',
-  connectors: 2,
-  bootNotificationTimeout: 10_000, // 10 sec timeout
-  heartbeatInterval: 60_000,
-});
-
-// Connection will timeout if CSMS doesn't respond
 ```
 
 ---

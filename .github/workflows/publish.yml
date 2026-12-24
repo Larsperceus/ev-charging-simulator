@@ -94,7 +94,7 @@ jobs:
           if npm view "ev-charging-simulator@$version" version 2>/dev/null | grep -q .; then
             echo "Version $version is already on npm"
           else
-            npm publish package/*.tgz $DRY_RUN
+            npm publish ./package/*.tgz $DRY_RUN
           fi
 
       - name: Setup Node.js for GitHub Packages

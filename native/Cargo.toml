@@ -1,6 +1,6 @@
 [package]
 name = "ocpp-load"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 license = "MIT"
 description = "Load generator for OCPP 1.6 central systems: many simulated chargers in one small process"

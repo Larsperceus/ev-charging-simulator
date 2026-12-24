@@ -32,5 +32,12 @@ describe('npm package tarball integration', () => {
       process.stdout.write('brand=' + charger.brandProfile?.name);
     `);
     expect(execSync('node brand.mjs', { cwd: tmpDir }).toString()).toContain('brand=alfen');
+
+    // Playwright loads tests with require() in a project without "type": "module"
+    fs.writeFileSync(path.join(tmpDir, 'plain.cjs'), `
+      const { poolFixture } = require('ev-charging-simulator');
+      process.stdout.write('fixture=' + typeof poolFixture);
+    `);
+    expect(execSync('node plain.cjs', { cwd: tmpDir }).toString()).toContain('fixture=function');
   });
 });

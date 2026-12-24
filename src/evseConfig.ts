@@ -1,14 +1,17 @@
 import { readFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { logger } from './utils/logger.js';
-import type { AuthOptions, BootOptions, PowerOptions } from './ocppClient.js';
+import type { AuthOptions, BootOptions, MeterOptions, PowerOptions } from './ocppClient.js';
 
 export type EvseConfigEntry = {
   evseId: string;
+  /** How to address this charger in a pool. Default: the evseId. */
+  name?: string;
   connectors?: number;
   csmsUrl?: string;
   brand?: string;
   power?: PowerOptions;
+  meter?: MeterOptions;
   /** A start waits for a car to be plugged in, for up to ConnectionTimeOut seconds. Default false. */
   requirePlugIn?: boolean;
   /** HTTP Basic Auth on the connection to the CSMS. */
@@ -167,6 +170,8 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
                 power: value.power as EvseConfigEntry['power'],
                 ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
                 ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
+                ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
+                ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
                 boot: value.boot as EvseConfigEntry['boot'],
                 locationId,
                 location: { id: locationId, name: locationName },
@@ -193,6 +198,8 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
           power: value.power,
           ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
           ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
+          ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
+          ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
           boot: value.boot,
           locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
           location: typeof value.locationId === 'string' && locations[value.locationId]
@@ -252,6 +259,8 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
               power: value.power as EvseConfigEntry['power'],
               ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
               ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
+              ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
+              ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
               boot: value.boot as EvseConfigEntry['boot'],
               locationId,
               location: { id: locationId, name: locationName },
@@ -278,6 +287,8 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
         power: value.power,
         ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
         ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
+        ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
+        ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
         boot: value.boot,
         locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
         location: typeof value.locationId === 'string' && locations[value.locationId]

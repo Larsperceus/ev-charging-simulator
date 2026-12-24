@@ -5,7 +5,12 @@ export type {
   ChargerProperties,
   ChargerFleetLoadOptions,
   ChargerSnapshot,
+  ChargeOptions,
+  ChargeResult,
 } from './charger.js';
+
+export { ChargerPool, createPool, poolFixture } from './pool.js';
+export type { ChargerSelector, PoolFixture, PoolFixtureOptions, PoolOptions, PoolSource, PoolWorker } from './pool.js';
 
 export type { EvseConfigEntry } from './evseConfig.js';
 export { loadEvseConfig } from './evseConfig.js';

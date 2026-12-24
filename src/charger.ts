@@ -2,7 +2,7 @@ import { loadBrandProfiles, selectBrandProfile, type BrandProfile, type BrandPro
 import { loadEvseConfig, normalizeEvseConfigObject, type EvseConfigEntry } from './evseConfig.js';
 import {
   type BootOptions, OcppClient, type CallOverride, type ConnectorState, type LocalStartResult,
-  type ConnectorPower, type LocalStopResult, type MeterOptions, type TlsOptions,
+  type ConnectorPower, type LocalStopResult, type TlsOptions,
 } from './ocppClient.js';
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
@@ -12,7 +12,7 @@ import type { TrafficEvent } from './trafficBus.js';
 
 const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
 
-export type ChargerProperties = EvseConfigEntry & { evseId: string; meter?: MeterOptions; tls?: TlsOptions };
+export type ChargerProperties = EvseConfigEntry & { tls?: TlsOptions };
 
 export type ChargerOptions = {
   csmsUrl?: string;
@@ -31,6 +31,21 @@ export type ChargerFleetLoadOptions = {
   profilesConfig?: BrandProfilesConfig | null;
   chargerPassword?: string;
 };
+
+export type ChargeOptions = {
+  /** Default 1. */
+  connectorId?: number;
+  /** Default 'LOCALTAG'. */
+  idTag?: string;
+  /** Plugs in this car first and unplugs it afterwards. */
+  ev?: EvOptions;
+  /** How long to charge, without waiting for it. Default 30; 0 skips it. */
+  minutes?: number;
+  /** Set to false to leave the session running. Default true. */
+  stop?: boolean;
+};
+
+export type ChargeResult = { transactionId: number | null; energyWh: number };
 
 export type ChargerSnapshot = {
   evseId: string;
@@ -147,6 +162,21 @@ export class Charger {
 
   public async stopConnector(connectorId = 1): Promise<LocalStopResult> {
     return this.client.stopConnector(connectorId);
+  }
+
+  /** A whole charging session: plug in, start, charge, stop and unplug. Throws if it cannot start. */
+  public async charge(options: ChargeOptions = {}): Promise<ChargeResult> {
+    const { connectorId = 1, idTag, ev, minutes = 30, stop = true } = options;
+    if (ev) await this.plugIn(ev, connectorId);
+    const before = this.getMeterValue(connectorId);
+    const started = await this.localStart(connectorId, idTag);
+    if (!started.ok) throw new Error(`Charging on connector ${connectorId} of ${this.evseId} did not start: ${started.reason}`);
+    if (minutes > 0) await this.fastForward(minutes);
+    if (stop) {
+      await this.stopConnector(connectorId);
+      if (ev) await this.unplug(connectorId);
+    }
+    return { transactionId: started.transactionId, energyWh: this.getMeterValue(connectorId) - before };
   }
 
   public async setStatus(status: `${ConnectorState}`, connectorId = 1): Promise<void> {

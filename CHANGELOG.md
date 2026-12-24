@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.3.0] - 2026-12-24
 
 ### Added
+- `createPool()`: a group of chargers that you address by number, name or evseId, with `each()`, `pick()` and `filter()`. `poolFixture()` makes it a fixture for Playwright and Vitest.
+- `charger.charge()`: a whole charging session in one call.
+- Config files accept `name` and `meter` per charger.
 - Smart Charging: `SetChargingProfile`, `ClearChargingProfile` and `GetCompositeSchedule`, and a profile in `RemoteStartTransaction`. Limits affect the power, meter values and status (`SuspendedEVSE` at 0). `getChargingProfiles()` shows what is installed. Available for the brands `generic` and `alfen`.
 - `charger.simulate`: power loss, network loss, overheating (fault or derating), every OCPP error code, emergency stop, and the EV pausing, resuming or disconnecting. Also available as `POST /control/simulate/{scenario}`.
 - `waitForCall()`, `waitForMessage()`, `waitForStatus()`, `messages()` and `clearMessages()`.
@@ -28,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SuspendedEV`, `SuspendedEVSE` and `Reserved` states; `ChargePointErrorCode` is exported.
 
 ### Fixed
+- The package can be imported from a project without `"type": "module"`, such as a default Playwright project (Node.js 20.19+ or 22.12+). Before, this failed with `No "exports" main defined`.
 - The brand profiles that ship with the package are found when it is installed with npm, and in the Docker image. Before, they were only read from the working directory. A `brand-profiles.json` there still takes precedence.
 - A transaction stopped while offline is no longer lost.
 - `ClearCache` clears the idTags the charger remembered.

@@ -164,6 +164,16 @@ type LocalStopResult =
   | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' };
 ```
 
+#### `charge(options?): Promise<{ transactionId, energyWh }>`
+
+A whole session in one call: start, charge for `minutes` (default 30, without waiting for it) and stop. Throws if it does not start.
+
+```typescript
+await charger.charge({ idTag: 'RFID-001', minutes: 60, ev: { soc: 20, targetSoc: 80 } });
+```
+
+With `ev` the car is plugged in first and unplugged afterwards. `stop: false` leaves the session running. Also takes a `connectorId`. It uses [`fastForward()`](#predictable-metering), which moves the clock of the charger ahead for all its connectors.
+
 #### `getPower(connectorId?: number): { amps: number; volts: number; phases: 1 | 3; watts: number }`
 
 Returns the power of the station or, with a `connectorId`, what that connector may use right now. Watts is derived (`amps * volts * phases`).
@@ -195,6 +205,53 @@ type ChargerSnapshot = {
 #### `getClient(): OcppClient`
 
 Returns the underlying `OcppClient`. Useful for lower-level control in tests (e.g. `authorize()`, `dataTransfer()`, `sendMeterValues()`).
+
+---
+
+### `createPool(source, options?): Promise<ChargerPool>`
+
+A group of chargers that you address by number, name or evseId.
+
+```typescript
+import { createPool } from 'ev-charging-simulator';
+
+const pool = await createPool({ left: 'EV-001', right: { connectors: 2 } }, {
+  csmsUrl: 'ws://localhost:9000/ocpp1.6',
+  defaults: { power: { amps: 32, phases: 3 } },   // for all chargers
+});
+await pool.connect();
+
+await pool.get('left').localStart();              // by name
+await pool.get(2).plugIn();                       // by number, starting at 1
+await pool.each(charger => charger.charge());     // all at the same time
+await pool.pick(1, 3).each(c => c.localStart());  // some of them
+pool.filter(c => c.getState() === 'Available');   // a smaller pool
+const { left, right } = pool.byName;
+
+await pool.shutdown();
+```
+
+| `source` | Chargers |
+|---|---|
+| `3` | `EVSE-001`, `EVSE-002` and `EVSE-003` |
+| `['EV-1', { evseId: 'EV-2', connectors: 2 }]` | By id, or with properties |
+| `{ left: 'EV-1', right: { connectors: 2 } }` | By name. Without an `evseId`, the name is used |
+| `'./evse-config.json'` | From a [config file](#loadchargersfromconfigsource-options-promisecharger), where an entry can have a `name` |
+
+`each()` returns the results in order. If chargers fail, it waits for the others and throws one error that names them.
+
+A scenario is a function, so you can run it on any charger or group:
+
+```typescript
+const powerLossWhileCharging = async (charger: Charger) => {
+  await charger.localStart();
+  await charger.simulate.powerLoss({ forMs: 1_000 });
+  await charger.waitForStatus('Available');
+};
+
+await powerLossWhileCharging(pool.get(1));
+await pool.pick(2, 3).each(powerLossWhileCharging);
+```
 
 ---
 
@@ -547,29 +604,38 @@ test('CSMS shows active transaction', async ({ page, charger }) => {
 });
 ```
 
-If you need multiple chargers per test, parametrize the fixture or create a fleet fixture:
+#### Several chargers
+
+`poolFixture()` creates the chargers, connects them and shuts them down after the test, also when the test fails. Give them names and TypeScript completes them:
 
 ```typescript
-// fixtures.ts (fleet variant)
+// fixtures.ts
 import { test as base } from '@playwright/test';
-import { createChargers, type Charger } from 'ev-charging-simulator';
+import { poolFixture, type ChargerPool } from 'ev-charging-simulator';
 
-type Fixtures = {
-  chargerFleet: Charger[];
-};
-
-export const test = base.extend<Fixtures>({
-  chargerFleet: async ({}, use) => {
-    const chargers = createChargers(
-      [{ evseId: 'FLEET-001' }, { evseId: 'FLEET-002' }, { evseId: 'FLEET-003' }],
-      { csmsUrl: process.env.CSMS_URL ?? 'ws://localhost:9000/ocpp1.6' },
-    );
-    await Promise.all(chargers.map(c => c.connect()));
-    await use(chargers);
-    await Promise.all(chargers.map(c => c.shutdown()));
-  },
+export const test = base.extend<{ chargers: ChargerPool<'left' | 'right'> }>({
+  chargers: poolFixture(
+    { left: 'EV-001', right: { evseId: 'EV-002', connectors: 2 } },
+    { csmsUrl: process.env.CSMS_URL },
+  ),
 });
 ```
+
+```typescript
+test('only the left charger is charging', async ({ page, chargers }) => {
+  await chargers.get('left').localStart();       // or chargers.get(1)
+  await chargers.get('right').charge({ connectorId: 2, minutes: 30 });
+  // ...
+});
+```
+
+Playwright runs test files in parallel, and two chargers with the same id push each other off the CSMS. Give every worker its own ids:
+
+```typescript
+poolFixture(({ parallelIndex }) => ({ left: `W${parallelIndex}-LEFT`, right: `W${parallelIndex}-RIGHT` }))
+```
+
+Use `[poolFixture(...), { scope: 'worker' }]` to keep the chargers connected for all tests of a worker. Pass `connect: false` to connect in the test itself. `poolFixture()` also works with `test.extend()` of Vitest, which has no worker numbers. In a project without `"type": "module"`, Node.js 20.19+ or 22.12+ is required.
 
 ---
 

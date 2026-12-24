@@ -10,5 +10,5 @@ export type TrafficEvent = {
   payload: Record<string, unknown>;
 };
 
-export const trafficBus = new EventEmitter();
+export const trafficBus: EventEmitter = new EventEmitter();
 trafficBus.setMaxListeners(100);

@@ -38,11 +38,11 @@
   "exports": {
     ".": {
       "types": "./dist/public.d.ts",
-      "import": "./dist/public.js"
+      "default": "./dist/public.js"
     },
     "./server": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     }
   },
   "files": [

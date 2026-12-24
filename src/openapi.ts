@@ -902,6 +902,45 @@ export const openApiSpec = {
         },
       },
     },
+    '/ocpp/cs/set-charging-profile': {
+      post: {
+        tags: ['OCPP CS'],
+        summary: 'CS SetChargingProfile command',
+        operationId: 'csSetChargingProfile',
+        requestBody: { $ref: '#/components/requestBodies/SetChargingProfileBody' },
+        responses: {
+          '200': { description: 'Accepted or Rejected' },
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '404': { $ref: '#/components/responses/NotFound' },
+        },
+      },
+    },
+    '/ocpp/cs/clear-charging-profile': {
+      post: {
+        tags: ['OCPP CS'],
+        summary: 'CS ClearChargingProfile command',
+        operationId: 'csClearChargingProfile',
+        requestBody: { $ref: '#/components/requestBodies/ClearChargingProfileBody' },
+        responses: {
+          '200': { description: 'Accepted, or Unknown if nothing matched' },
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '404': { $ref: '#/components/responses/NotFound' },
+        },
+      },
+    },
+    '/ocpp/cs/get-composite-schedule': {
+      post: {
+        tags: ['OCPP CS'],
+        summary: 'CS GetCompositeSchedule command',
+        operationId: 'csGetCompositeSchedule',
+        requestBody: { $ref: '#/components/requestBodies/GetCompositeScheduleBody' },
+        responses: {
+          '200': { description: 'The schedule, or Rejected for an unknown connector' },
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '404': { $ref: '#/components/responses/NotFound' },
+        },
+      },
+    },
     '/ws/traffic': {
       'x-websocket': true,
       get: {
@@ -1317,6 +1356,7 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
                 evseId: { type: 'string' },
                 connectorId: { type: 'integer' },
                 idTag: { type: 'string' },
+                chargingProfile: { $ref: '#/components/schemas/ChargingProfile' },
               },
             },
           },
@@ -1408,6 +1448,56 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
           },
         },
       },
+      SetChargingProfileBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['connectorId', 'csChargingProfiles'],
+              properties: {
+                evseId: { type: 'string' },
+                connectorId: { type: 'integer', minimum: 0, description: '0 is the station' },
+                csChargingProfiles: { $ref: '#/components/schemas/ChargingProfile' },
+              },
+            },
+          },
+        },
+      },
+      ClearChargingProfileBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {
+                evseId: { type: 'string' },
+                id: { type: 'integer' },
+                connectorId: { type: 'integer', minimum: 0, description: '0 is the station' },
+                chargingProfilePurpose: { type: 'string', enum: ['ChargePointMaxProfile', 'TxDefaultProfile', 'TxProfile'] },
+                stackLevel: { type: 'integer', minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+      GetCompositeScheduleBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['connectorId', 'duration'],
+              properties: {
+                evseId: { type: 'string' },
+                connectorId: { type: 'integer', minimum: 0, description: '0 is the station' },
+                duration: { type: 'integer', minimum: 0, description: 'Seconds' },
+                chargingRateUnit: { type: 'string', enum: ['A', 'W'] },
+              },
+            },
+          },
+        },
+      },
       CancelReservationBody: {
         required: true,
         content: {
@@ -1425,6 +1515,43 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
       },
     },
     schemas: {
+      ChargingProfile: {
+        type: 'object',
+        required: ['chargingProfileId', 'stackLevel', 'chargingProfilePurpose', 'chargingProfileKind', 'chargingSchedule'],
+        properties: {
+          chargingProfileId: { type: 'integer' },
+          transactionId: { type: 'integer' },
+          stackLevel: { type: 'integer', minimum: 0 },
+          chargingProfilePurpose: { type: 'string', enum: ['ChargePointMaxProfile', 'TxDefaultProfile', 'TxProfile'] },
+          chargingProfileKind: { type: 'string', enum: ['Absolute', 'Recurring', 'Relative'] },
+          recurrencyKind: { type: 'string', enum: ['Daily', 'Weekly'] },
+          validFrom: { type: 'string', format: 'date-time' },
+          validTo: { type: 'string', format: 'date-time' },
+          chargingSchedule: {
+            type: 'object',
+            required: ['chargingRateUnit', 'chargingSchedulePeriod'],
+            properties: {
+              duration: { type: 'integer', minimum: 0 },
+              startSchedule: { type: 'string', format: 'date-time' },
+              chargingRateUnit: { type: 'string', enum: ['A', 'W'] },
+              minChargingRate: { type: 'number' },
+              chargingSchedulePeriod: {
+                type: 'array',
+                minItems: 1,
+                items: {
+                  type: 'object',
+                  required: ['startPeriod', 'limit'],
+                  properties: {
+                    startPeriod: { type: 'integer', minimum: 0 },
+                    limit: { type: 'number', minimum: 0, description: 'Amps per phase, or watts in total' },
+                    numberPhases: { type: 'integer', minimum: 1, maximum: 3 },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       ErrorResponse: {
         type: 'object',
         required: ['error'],

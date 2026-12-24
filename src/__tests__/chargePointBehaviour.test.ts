@@ -202,7 +202,7 @@ describe('advertised capabilities', () => {
     const t = await setup({ connectors: 2 });
     const [, , config] = await t.request('GetConfiguration', { key: ['SupportedFeatureProfiles', 'NumberOfConnectors'] });
 
-    expect(config.configurationKey.map((k: any) => k.value)).toEqual(['Core,FirmwareManagement,RemoteTrigger,Reservation', '2']);
+    expect(config.configurationKey.map((k: any) => k.value)).toEqual(['Core,FirmwareManagement,RemoteTrigger,Reservation,SmartCharging', '2']);
     expect((await t.request('DataTransfer', { vendorId: 'X' }))[2]).toEqual({ status: 'UnknownVendorId' });
   });
 
@@ -211,6 +211,6 @@ describe('advertised capabilities', () => {
     const [, , config] = await t.request('GetConfiguration', { key: ['SupportedFeatureProfiles', 'NumberOfConnectors'] });
 
     expect(config.unknownKey).toEqual([]);
-    expect(config.configurationKey[0].value).toBe('Core,FirmwareManagement,RemoteTrigger,Reservation');
+    expect(config.configurationKey[0].value).toBe('Core,FirmwareManagement,RemoteTrigger,Reservation,SmartCharging');
   });
 });

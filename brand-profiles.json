@@ -17,7 +17,10 @@
         "TriggerMessage",
         "ReserveNow",
         "CancelReservation",
-        "DataTransfer"
+        "DataTransfer",
+        "SetChargingProfile",
+        "ClearChargingProfile",
+        "GetCompositeSchedule"
       ],
       "config": {
         "mode": "lenient",
@@ -31,7 +34,8 @@
         "FirmwareManagement",
         "Diagnostics",
         "RemoteTrigger",
-        "Reservation"
+        "Reservation",
+        "SmartCharging"
       ],
       "discovery": {
         "mdns": {
@@ -57,7 +61,10 @@
         "TriggerMessage",
         "ReserveNow",
         "CancelReservation",
-        "DataTransfer"
+        "DataTransfer",
+        "SetChargingProfile",
+        "ClearChargingProfile",
+        "GetCompositeSchedule"
       ],
       "config": {
         "mode": "strict",
@@ -67,7 +74,11 @@
           "MeterValuesSampledData",
           "SupportedProfiles",
           "SupportedFeatureProfiles",
-          "NumberOfConnectors"
+          "NumberOfConnectors",
+          "ChargeProfileMaxStackLevel",
+          "ChargingScheduleAllowedChargingRateUnit",
+          "ChargingScheduleMaxPeriods",
+          "MaxChargingProfilesInstalled"
         ]
       },
       "firmware": {
@@ -78,7 +89,8 @@
         "FirmwareManagement",
         "Reservation",
         "Diagnostics",
-        "RemoteTrigger"
+        "RemoteTrigger",
+        "SmartCharging"
       ],
       "discovery": {
         "mdns": {

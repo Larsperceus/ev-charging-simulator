@@ -7,6 +7,7 @@ import {
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
 import type { ChargerSimulator } from './simulation.js';
+import type { InstalledChargingProfile } from './smartCharging.js';
 import type { TrafficEvent } from './trafficBus.js';
 
 const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
@@ -182,6 +183,11 @@ export class Charger {
   /** Transaction messages that still have to be sent, e.g. because the charger is offline. */
   public getQueuedMessages() {
     return this.client.getQueuedMessages();
+  }
+
+  /** The charging profiles set by the CSMS that are still installed; connectorId 0 is the station. */
+  public getChargingProfiles(): InstalledChargingProfile[] {
+    return this.client.getChargingProfiles();
   }
 
   public clearMessages(): void {

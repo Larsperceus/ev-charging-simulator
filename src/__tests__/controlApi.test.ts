@@ -44,7 +44,10 @@ function createMockClient() {
     applyUpdateFirmware: () => ({ status: 'Accepted' }),
     applyGetDiagnostics: () => ({ status: 'Accepted', fileName: 'diagnostics.log' }),
     applyReserveNow: () => ({ status: 'Accepted' }),
-    applyCancelReservation: () => ({ status: 'Accepted' })
+    applyCancelReservation: () => ({ status: 'Accepted' }),
+    applySetChargingProfile: () => ({ status: 'Accepted' }),
+    applyClearChargingProfile: () => ({ status: 'Unknown' }),
+    applyGetCompositeSchedule: () => ({ status: 'Accepted' })
   };
 }
 
@@ -449,5 +452,22 @@ describe('Control API endpoints', () => {
     const status = await request(app).get('/status').expect(200);
     expect(status.body.evseCount).toBe(2);
     expect(Array.isArray(status.body.evses)).toBe(true);
+  });
+
+  it('accepts charging profiles and refuses incomplete ones', async () => {
+    const csChargingProfiles = {
+      chargingProfileId: 1, stackLevel: 0, chargingProfilePurpose: 'TxDefaultProfile', chargingProfileKind: 'Relative',
+      chargingSchedule: { chargingRateUnit: 'A', chargingSchedulePeriod: [{ startPeriod: 0, limit: 10 }] },
+    };
+    const post = (path: string, body: object) => request(app).post(`/ocpp/cs/${path}`).send({ evseId: 'EVSE-1', ...body });
+
+    const set = await post('set-charging-profile', { connectorId: 1, csChargingProfiles });
+    expect([set.status, set.body.result.status]).toEqual([200, 'Accepted']);
+    expect((await post('set-charging-profile', { connectorId: 1 })).status).toBe(400);
+    expect((await post('clear-charging-profile', {})).body.result.status).toBe('Unknown');
+    expect((await post('get-composite-schedule', { connectorId: 1, duration: 60 })).status).toBe(200);
+    expect((await post('get-composite-schedule', { connectorId: 1 })).status).toBe(400);
+    expect((await post('remote-start', { idTag: 'A', chargingProfile: {} })).status).toBe(400);
+    expect((await post('remote-start', { idTag: 'A', chargingProfile: csChargingProfiles })).status).toBe(200);
   });
 });

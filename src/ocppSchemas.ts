@@ -42,16 +42,83 @@ const clearCacheSchema = {
   additionalProperties: true
 } as const;
 
-type RemoteStartTransaction = { connectorId?: number; idTag: string };
-const remoteStartSchema: JSONSchemaType<RemoteStartTransaction> = {
+const chargingProfileSchema = {
+  type: 'object',
+  properties: {
+    chargingProfileId: { type: 'integer' },
+    transactionId: { type: 'integer' },
+    stackLevel: { type: 'integer', minimum: 0 },
+    chargingProfilePurpose: { type: 'string', enum: ['ChargePointMaxProfile', 'TxDefaultProfile', 'TxProfile'] },
+    chargingProfileKind: { type: 'string', enum: ['Absolute', 'Recurring', 'Relative'] },
+    recurrencyKind: { type: 'string', enum: ['Daily', 'Weekly'] },
+    validFrom: { type: 'string' },
+    validTo: { type: 'string' },
+    chargingSchedule: {
+      type: 'object',
+      properties: {
+        duration: { type: 'integer', minimum: 0 },
+        startSchedule: { type: 'string' },
+        chargingRateUnit: { type: 'string', enum: ['A', 'W'] },
+        chargingSchedulePeriod: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              startPeriod: { type: 'integer', minimum: 0 },
+              limit: { type: 'number', minimum: 0 },
+              numberPhases: { type: 'integer', minimum: 1, maximum: 3 }
+            },
+            required: ['startPeriod', 'limit']
+          }
+        },
+        minChargingRate: { type: 'number' }
+      },
+      required: ['chargingRateUnit', 'chargingSchedulePeriod']
+    }
+  },
+  required: ['chargingProfileId', 'stackLevel', 'chargingProfilePurpose', 'chargingProfileKind', 'chargingSchedule']
+} as const;
+
+const setChargingProfileSchema = {
+  type: 'object',
+  properties: {
+    connectorId: { type: 'integer', minimum: 0 },
+    csChargingProfiles: chargingProfileSchema
+  },
+  required: ['connectorId', 'csChargingProfiles']
+} as const;
+
+const clearChargingProfileSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'integer' },
+    connectorId: { type: 'integer', minimum: 0 },
+    chargingProfilePurpose: chargingProfileSchema.properties.chargingProfilePurpose,
+    stackLevel: { type: 'integer', minimum: 0 }
+  }
+} as const;
+
+const getCompositeScheduleSchema = {
+  type: 'object',
+  properties: {
+    connectorId: { type: 'integer', minimum: 0 },
+    duration: { type: 'integer', minimum: 0 },
+    chargingRateUnit: { type: 'string', enum: ['A', 'W'] }
+  },
+  required: ['connectorId', 'duration']
+} as const;
+
+const remoteStartSchema = {
   type: 'object',
   properties: {
     connectorId: { type: 'integer', minimum: 0, nullable: true },
-    idTag: { type: 'string', minLength: 1 }
+    idTag: { type: 'string', minLength: 1 },
+    chargingProfile: chargingProfileSchema
   },
   required: ['idTag'],
   additionalProperties: true
-};
+} as const;
 
 type RemoteStopTransaction = { transactionId?: number; connectorId?: number };
 const remoteStopSchema: JSONSchemaType<RemoteStopTransaction> = {
@@ -171,7 +238,10 @@ const validators = {
   GetDiagnostics: ajv.compile(getDiagnosticsSchema),
   TriggerMessage: ajv.compile(triggerMessageSchema),
   ReserveNow: ajv.compile(reserveNowSchema),
-  CancelReservation: ajv.compile(cancelReservationSchema)
+  CancelReservation: ajv.compile(cancelReservationSchema),
+  SetChargingProfile: ajv.compile(setChargingProfileSchema),
+  ClearChargingProfile: ajv.compile(clearChargingProfileSchema),
+  GetCompositeSchedule: ajv.compile(getCompositeScheduleSchema)
 } as const;
 
 type ValidationResult = { valid: true } | { valid: false; message: string };

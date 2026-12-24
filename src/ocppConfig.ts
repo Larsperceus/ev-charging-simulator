@@ -20,7 +20,13 @@ export const defaultConfiguration = [
   { key: 'LocalPreAuthorize', readonly: false, value: 'false' },
 
   // ── Supported feature profiles ────────────────────────────────────
-  { key: 'SupportedFeatureProfiles', readonly: true, value: 'Core,FirmwareManagement,RemoteTrigger,Reservation' },
+  { key: 'SupportedFeatureProfiles', readonly: true, value: 'Core,FirmwareManagement,RemoteTrigger,Reservation,SmartCharging' },
+
+  // ── Smart Charging Profile ────────────────────────────────────────
+  { key: 'ChargeProfileMaxStackLevel', readonly: true, value: '10' },
+  { key: 'ChargingScheduleAllowedChargingRateUnit', readonly: true, value: 'Current,Power' },
+  { key: 'ChargingScheduleMaxPeriods', readonly: true, value: '48' },
+  { key: 'MaxChargingProfilesInstalled', readonly: true, value: '20' },
 
   // ── Alfen-specific ────────────────────────────────────────────────
   { key: 'PW-SetChargerPassword', readonly: false, value: '' },

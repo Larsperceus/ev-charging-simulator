@@ -1,4 +1,6 @@
 import express from 'express';
+import { validateCsCall } from '../../ocppSchemas.js';
+import type { ChargingProfile, ChargingProfileFilter, ChargingRateUnit } from '../../smartCharging.js';
 
 type ParserInteger = (
   value: unknown,
@@ -21,7 +23,7 @@ export function registerOcppCsRoutes<TEntry extends {
     applyChangeAvailability(payload: { connectorId: number; type: 'Operative' | 'Inoperative' }): { status: string };
     applyClearCache(): { status: string };
     applyTriggerMessage(payload: { requestedMessage: string; connectorId?: number }): Promise<{ status: string }>;
-    applyRemoteStart(payload: { connectorId?: number; idTag: string }): Promise<{ status: string }>;
+    applyRemoteStart(payload: { connectorId?: number; idTag: string; chargingProfile?: ChargingProfile }): Promise<{ status: string }>;
     applyRemoteStop(payload: { transactionId?: number; connectorId?: number }): Promise<{ status: string }>;
     applyReset(payload: { type?: 'Soft' | 'Hard' }): Promise<{ status: string }>;
     applyUnlockConnector(payload: { connectorId: number }): { status: string };
@@ -29,6 +31,9 @@ export function registerOcppCsRoutes<TEntry extends {
     applyGetDiagnostics(payload: { location: string; retries?: number; retryInterval?: number; startTime?: string; stopTime?: string }): { status: string; fileName?: string; error?: string; message?: string };
     applyReserveNow(payload: { connectorId: number; expiryDate: string; idTag: string; reservationId: number }): { status: string; error?: string; message?: string };
     applyCancelReservation(payload: { reservationId: number }): { status: string; error?: string; message?: string };
+    applySetChargingProfile(payload: { connectorId: number; csChargingProfiles: ChargingProfile }): { status: string };
+    applyClearChargingProfile(payload: ChargingProfileFilter): { status: string };
+    applyGetCompositeSchedule(payload: { connectorId: number; duration: number; chargingRateUnit?: ChargingRateUnit }): { status: string };
   };
 }>(params: {
   app: express.Express;
@@ -53,6 +58,12 @@ export function registerOcppCsRoutes<TEntry extends {
     sendUnexpectedError,
     onChangeConfigurationApplied,
   } = params;
+
+  const isValidCall = (action: string, payload: unknown, res: express.Response): boolean => {
+    const validation = validateCsCall(action, payload);
+    if (!validation.valid) sendError(res, 400, 'bad_request', validation.message);
+    return validation.valid;
+  };
 
   app.post('/ocpp/cs/get-configuration', (req, res) => {
     const entry = requireClientEntry(req, res);
@@ -122,13 +133,15 @@ export function registerOcppCsRoutes<TEntry extends {
   app.post('/ocpp/cs/remote-start', async (req, res) => {
     const entry = requireClientEntry(req, res);
     if (!entry) return;
-    const { connectorId, idTag } = req.body ?? {};
+    const { connectorId, idTag, chargingProfile } = req.body ?? {};
     const parsedConnectorId = parseOptionalInteger(connectorId, 'connectorId', res, { min: 1 });
     if (parsedConnectorId === null) return;
     const parsedIdTag = parseRequiredString(idTag, 'idTag', res);
     if (parsedIdTag === null) return;
+    const start = { connectorId: parsedConnectorId, idTag: parsedIdTag, ...(chargingProfile ? { chargingProfile } : {}) };
+    if (!isValidCall('RemoteStartTransaction', start, res)) return;
     try {
-      const result = await entry.client.applyRemoteStart({ connectorId: parsedConnectorId, idTag: parsedIdTag });
+      const result = await entry.client.applyRemoteStart(start);
       res.json({ ok: true, result });
     } catch (error) {
       sendUnexpectedError(res, 'POST /ocpp/cs/remote-start', error);
@@ -282,5 +295,29 @@ export function registerOcppCsRoutes<TEntry extends {
     }
 
     res.json({ ok: true, result });
+  });
+
+  app.post('/ocpp/cs/set-charging-profile', (req, res) => {
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+    const { evseId: _evseId, ...payload } = req.body ?? {};
+    if (!isValidCall('SetChargingProfile', payload, res)) return;
+    res.json({ ok: true, result: entry.client.applySetChargingProfile(payload) });
+  });
+
+  app.post('/ocpp/cs/clear-charging-profile', (req, res) => {
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+    const { evseId: _evseId, ...payload } = req.body ?? {};
+    if (!isValidCall('ClearChargingProfile', payload, res)) return;
+    res.json({ ok: true, result: entry.client.applyClearChargingProfile(payload) });
+  });
+
+  app.post('/ocpp/cs/get-composite-schedule', (req, res) => {
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+    const { evseId: _evseId, ...payload } = req.body ?? {};
+    if (!isValidCall('GetCompositeSchedule', payload, res)) return;
+    res.json({ ok: true, result: entry.client.applyGetCompositeSchedule(payload) });
   });
 }

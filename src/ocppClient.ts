@@ -14,6 +14,11 @@ import { trafficBus, type TrafficEvent } from './trafficBus.js';
 import { MessageLog, waitUntil, type WaitOptions } from './messageLog.js';
 import { ChargerSimulator, NORMAL_TEMPERATURE } from './simulation.js';
 import { Ev, type EvOptions } from './ev.js';
+import {
+  ChargingProfiles, isValidProfile,
+  type ChargingLimit, type ChargingProfile, type ChargingProfileFilter, type ChargingRateUnit,
+  type ChargingSchedulePeriod, type InstalledChargingProfile,
+} from './smartCharging.js';
 
 export type LocalStartResult =
   | { ok: true; transactionId: number | null }
@@ -82,13 +87,17 @@ interface Connector {
   reservationExpiryAt?: number | null;
   reservationTimer?: NodeJS.Timeout | null;
   starting?: boolean;
+  /** When the transaction began, on the clock of the charger. */
+  startedAt?: number;
+  /** SuspendedEVSE because a charging profile allows nothing at the moment. */
+  pausedByProfile?: boolean;
   inoperativeWhenIdle?: boolean;
   /** Ends the wait for a car after a start: true when it was plugged in. */
   endCarWait?: (arrived: boolean) => void;
 }
 
 /** Feature profiles with actual handlers; a brand profile cannot advertise more than this. */
-const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'RemoteTrigger', 'Reservation'];
+const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'RemoteTrigger', 'Reservation', 'SmartCharging'];
 
 interface PowerModel {
   amps: number;  // per phase, default 16
@@ -194,6 +203,8 @@ type TransactionMessage = {
 };
 
 const MAX_QUEUED_MESSAGES = 1_000;
+/** Keeps the answer to a GetCompositeSchedule for a very long duration within bounds. */
+const MAX_COMPOSITE_PERIODS = 1_000;
 
 const NUMERIC_KEYS = [
   'HeartbeatInterval', 'MeterValueSampleInterval', 'ClockAlignedDataInterval', 'ConnectionTimeOut', 'ResetRetries',
@@ -203,6 +214,8 @@ const BOOLEAN_KEYS = [
   'StopTransactionOnEVSideDisconnect', 'StopTransactionOnInvalidId', 'UnlockConnectorOnEVSideDisconnect',
   'AuthorizeRemoteTxRequests', 'LocalAuthorizeOffline', 'LocalPreAuthorize', 'AllowOfflineTxForUnknownId',
 ];
+
+type RemoteStartPayload = { connectorId?: number; idTag: string; chargingProfile?: ChargingProfile };
 
 type PendingRequest = {
   resolve: (payload: OcppPayload) => void;
@@ -224,6 +237,8 @@ export class OcppClient {
   private hbTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private alignedTimer: NodeJS.Timeout | null = null;
+  private profileTimer: NodeJS.Timeout | null = null;
+  private readonly profiles = new ChargingProfiles();
   private heartbeatPeriod = 30_000;
   private meterPeriod = 5_000;
   public reconnectInterval = 2_000;
@@ -406,13 +421,16 @@ export class OcppClient {
     const { volts } = this.power;
     if (connectorId === 0) {
       const phases = this.installedPhases().filter(phase => !this.isPhaseLost(phase)).length;
-      const amps = this.stationAmps();
+      const amps = Math.min(this.stationAmps(), this.toAmps(this.stationLimit(), phases));
       return { amps, volts, phases: this.power.phases, watts: amps * volts * phases };
     }
     const c = this.requireConnector(connectorId);
-    const phases = this.installedPhases(connectorId).filter(phase => !this.isPhaseLost(phase, connectorId)).length;
+    const limits = [this.stationLimit(), this.connectorLimit(c)];
+    const phases = this.allowedPhases(c).length;
     const amps = this.divideAmps(c).get(connectorId) ?? 0;
-    return { amps, volts, phases: this.installedPhases(connectorId).length as 1 | 3, watts: amps * volts * phases };
+    // A limit in watts counts for all phases together, also when the car uses only one of them
+    const watts = Math.min(amps * volts * phases, ...limits.map(limit => (limit?.unit === 'W' ? limit.limit : Infinity)));
+    return { amps, volts, phases: this.installedPhases(connectorId).length as 1 | 3, watts };
   }
 
   public configurePower({ amps, volts, phases, shared, connectors = {} }: PowerOptions): void {
@@ -646,6 +664,7 @@ export class OcppClient {
     if (Number.isNaN(date.getTime())) throw new RangeError('Invalid date');
     this.clockOffsetMs = date.getTime() - Date.now();
     if (this.alignedTimer) this.scheduleAlignedValues();
+    void this.applyChargingLimits();
   }
 
   /**
@@ -670,9 +689,11 @@ export class OcppClient {
         let hours = Math.min(left, intervalMinutes) / 60;
         while (hours > 1e-9) {
           const untilAligned = (alignedAt - this.now().getTime()) / 3_600_000;
-          const charged = this.deliverEnergy(running(), Math.min(hours, Math.max(0, untilAligned)));
+          const untilLimit = (this.nextLimitChange() - this.now().getTime()) / 3_600_000;
+          const charged = this.deliverEnergy(running(), Math.min(hours, Math.max(0, untilAligned), untilLimit));
           this.clockOffsetMs += charged * 3_600_000;
           hours -= charged;
+          await this.applyChargingLimits();
           for (const c of running()) await this.suspendIfFull(c); // reported at the moment the car became full
           while (this.now().getTime() + 1 >= alignedAt) { // the clock has whole milliseconds
             await this.sendAlignedValues(alignedAt);
@@ -706,12 +727,161 @@ export class OcppClient {
 
   /** The phases a car on this connector can use now. */
   private usablePhases(c: Connector): Phase[] {
-    return this.installedPhases(c.id).slice(0, c.ev?.phases).filter(phase => !this.isPhaseLost(phase, c.id));
+    return this.allowedPhases(c).filter(phase => PHASES.indexOf(phase) < (c.ev?.phases ?? 3));
+  }
+
+  /** The phases this connector can offer now, regardless of the car. */
+  private allowedPhases(c: Connector): Phase[] {
+    const allowed = Math.min(this.stationLimit()?.phases ?? 3, this.connectorLimit(c)?.phases ?? 3);
+    return this.installedPhases(c.id).slice(0, allowed).filter(phase => !this.isPhaseLost(phase, c.id));
+  }
+
+  /* ===========================
+   * Smart charging
+   * =========================== */
+  private stationLimit(at = this.now().getTime()): ChargingLimit | undefined {
+    return this.profiles.stationLimit(at).limit;
+  }
+
+  private connectorLimit(c: Connector, at = this.now().getTime()): ChargingLimit | undefined {
+    return this.profiles.connectorLimit(c.id, at, c.startedAt).limit;
+  }
+
+  /** Amps per phase; Infinity without a limit. */
+  private toAmps(limit: ChargingLimit | undefined, phases: number): number {
+    if (!limit) return Infinity;
+    return limit.unit === 'A' ? limit.limit : limit.limit / (this.power.volts * Math.max(1, phases));
+  }
+
+  private nextLimitChange(): number {
+    const at = this.now().getTime();
+    return Math.min(
+      this.profiles.stationLimit(at).changesAt,
+      ...[...this.connectors.values()]
+        .filter(c => c.transactionId != null)
+        .map(c => this.profiles.connectorLimit(c.id, at, c.startedAt).changesAt),
+    );
+  }
+
+  private isPausedByProfile(c: Connector): boolean {
+    return this.stationLimit()?.limit === 0 || this.connectorLimit(c)?.limit === 0;
+  }
+
+  /** Suspends or resumes transactions when a limit becomes zero or no longer is, now and at the next change. */
+  private async applyChargingLimits(): Promise<void> {
+    this.scheduleLimitChange();
+    for (const c of this.connectors.values()) {
+      if (c.transactionId == null) continue;
+      const paused = this.isPausedByProfile(c);
+      if (paused && c.state === ConnectorState.Charging) {
+        const reported = this.setConnectorStatus(c.id, ConnectorState.SuspendedEVSE);
+        c.pausedByProfile = true;
+        await reported;
+      } else if (!paused && c.pausedByProfile && c.state === ConnectorState.SuspendedEVSE) {
+        await this.setConnectorStatus(c.id, ConnectorState.Charging);
+        await this.suspendIfFull(c);
+      }
+    }
+  }
+
+  private scheduleLimitChange(): void {
+    this.stopLimitTimer();
+    if (this.isShuttingDown || !this.powered || ![...this.connectors.values()].some(c => c.transactionId != null)) return;
+    const at = this.nextLimitChange();
+    if (at === Infinity) return;
+    const delay = Math.min(Math.max(1, at - this.now().getTime()), 86_400_000); // setTimeout cannot wait for weeks
+    this.profileTimer = setTimeout(() => { void this.applyChargingLimits(); }, delay);
+  }
+
+  private stopLimitTimer(): void {
+    if (this.profileTimer) { clearTimeout(this.profileTimer); this.profileTimer = null; }
+  }
+
+  /** The profiles set by the CSMS that are still installed. */
+  public getChargingProfiles(): InstalledChargingProfile[] {
+    return this.profiles.list();
+  }
+
+  private isAcceptableProfile(profile: ChargingProfile): boolean {
+    return isValidProfile(profile)
+      && profile.stackLevel <= this.configuredNumber('ChargeProfileMaxStackLevel', 0)
+      && profile.chargingSchedule.chargingSchedulePeriod.length <= this.configuredNumber('ChargingScheduleMaxPeriods', 1);
+  }
+
+  private installProfile(connectorId: number, profile: ChargingProfile): boolean {
+    return this.profiles.install(
+      connectorId, profile, this.now().getTime(), this.configuredNumber('MaxChargingProfilesInstalled', 1));
+  }
+
+  public applySetChargingProfile(payload: { connectorId: number; csChargingProfiles: ChargingProfile }) {
+    const { connectorId, csChargingProfiles: profile } = payload;
+    const rejected = { status: 'Rejected' as const };
+    const c = this.connectors.get(connectorId);
+    if (connectorId !== 0 && !c) return rejected;
+    if (profile.chargingProfilePurpose === 'ChargePointMaxProfile' && connectorId !== 0) return rejected;
+    if (profile.chargingProfilePurpose === 'TxProfile') {
+      if (c?.transactionId == null) return rejected;
+      if (profile.transactionId !== undefined && profile.transactionId !== c.transactionId) return rejected;
+    }
+    if (!this.isAcceptableProfile(profile) || !this.installProfile(connectorId, profile)) return rejected;
+    setImmediate(() => { void this.applyChargingLimits(); }); // answer first
+    return { status: 'Accepted' as const };
+  }
+
+  public applyClearChargingProfile(payload: ChargingProfileFilter) {
+    if (!this.profiles.clear(payload)) return { status: 'Unknown' as const };
+    setImmediate(() => { void this.applyChargingLimits(); });
+    return { status: 'Accepted' as const };
+  }
+
+  /** What the profiles and the hardware allow in the coming `duration` seconds, not counting the other connectors. */
+  public applyGetCompositeSchedule(payload: { connectorId: number; duration: number; chargingRateUnit?: ChargingRateUnit }) {
+    const { connectorId, duration, chargingRateUnit = 'A' } = payload;
+    const c = this.connectors.get(connectorId);
+    if (connectorId !== 0 && !c) return { status: 'Rejected' as const };
+
+    const start = Math.floor(this.now().getTime() / 1000) * 1000;
+    const startedAt = Math.min(c?.startedAt ?? start, start);
+    const hardwareAmps = Math.min(
+      this.stationAmps(), this.connectorPower.get(connectorId)?.amps ?? Infinity, this.derating.get(connectorId) ?? Infinity);
+    const periods: ChargingSchedulePeriod[] = [];
+    let end = start + duration * 1000;
+    for (let at = start; at < end || at === start;) {
+      const station = this.profiles.stationLimit(at);
+      const connector = c ? this.profiles.connectorLimit(c.id, at, startedAt) : { changesAt: Infinity };
+      const numberPhases = Math.min(
+        this.installedPhases(connectorId).length, station.limit?.phases ?? 3, connector.limit?.phases ?? 3);
+      const amps = Math.min(
+        hardwareAmps, this.toAmps(station.limit, numberPhases), this.toAmps(connector.limit, numberPhases));
+      const limit = Math.round((chargingRateUnit === 'A' ? amps : amps * this.power.volts * numberPhases) * 10) / 10;
+      const last = periods.at(-1);
+      if (last?.limit !== limit || last.numberPhases !== numberPhases) {
+        if (periods.length === MAX_COMPOSITE_PERIODS) {
+          end = at;
+          break;
+        }
+        periods.push({ startPeriod: Math.round((at - start) / 1000), limit, numberPhases });
+      }
+      at = Math.min(station.changesAt, connector.changesAt);
+    }
+
+    const scheduleStart = new Date(start).toISOString();
+    return {
+      status: 'Accepted' as const,
+      connectorId,
+      scheduleStart,
+      chargingSchedule: {
+        duration: Math.round((end - start) / 1000),
+        startSchedule: scheduleStart,
+        chargingRateUnit,
+        chargingSchedulePeriod: periods,
+      },
+    };
   }
 
   /**
    * Amps per phase for every charging connector: limited by the station, the connector and the car.
-   * When shared, everyone gets an equal part and what a car does not need goes to the others.
+   * When shared, or with a maximum for the station set by the CSMS, everyone gets an equal part and what a car does not need goes to the others.
    * `offerTo` is counted as charging and without the limit of its car.
    */
   private divideAmps(offerTo?: Connector): Map<number, number> {
@@ -720,26 +890,34 @@ export class OcppClient {
       .map(c => {
         const phases = this.usablePhases(c);
         const connectorLimit = Math.min(
-          this.stationAmps(), this.connectorPower.get(c.id)?.amps ?? Infinity, this.derating.get(c.id) ?? Infinity);
+          this.stationAmps(), this.connectorPower.get(c.id)?.amps ?? Infinity, this.derating.get(c.id) ?? Infinity,
+          this.toAmps(this.connectorLimit(c), phases.length));
         const carLimit = c === offerTo ? Infinity : (c.ev?.acceptedWatts ?? Infinity) / (this.power.volts * phases.length);
         return { id: c.id, phases, limit: Math.min(connectorLimit, carLimit), amps: 0 };
       })
       .filter(taker => taker.phases.length > 0);
 
-    if (!this.powerShared) return new Map(takers.map(({ id, limit }) => [id, limit]));
+    const station = this.stationLimit();
+    if (!this.powerShared && !station) return new Map(takers.map(({ id, limit }) => [id, limit]));
 
-    const free = new Map<Phase, number>(PHASES.map(phase => [phase, this.stationAmps()]));
+    const freeAmps = Math.min(
+      this.powerShared ? this.stationAmps() : Infinity, station?.unit === 'A' ? station.limit : Infinity);
+    const free = new Map<Phase, number>(PHASES.map(phase => [phase, freeAmps]));
+    let freeWatts = station?.unit === 'W' ? station.limit : Infinity;
     let open = takers.filter(taker => taker.limit > 0);
     while (open.length > 0) {
       const users = (phase: Phase) => open.filter(taker => taker.phases.includes(phase)).length;
+      const wattsPerAmp = this.power.volts * open.reduce((sum, taker) => sum + taker.phases.length, 0);
       const step = Math.min(
+        freeWatts / wattsPerAmp,
         ...open.map(taker => taker.limit - taker.amps),
         ...PHASES.filter(phase => users(phase) > 0).map(phase => free.get(phase)! / users(phase)),
       );
       for (const phase of PHASES) free.set(phase, free.get(phase)! - step * users(phase));
       for (const taker of open) taker.amps += step;
+      freeWatts -= step * wattsPerAmp;
       open = open.filter(taker =>
-        taker.limit - taker.amps > 1e-9 && taker.phases.every(phase => free.get(phase)! > 1e-9));
+        freeWatts > 1e-6 && taker.limit - taker.amps > 1e-9 && taker.phases.every(phase => free.get(phase)! > 1e-9));
     }
     return new Map(takers.map(({ id, amps }) => [id, amps]));
   }
@@ -1141,6 +1319,7 @@ export class OcppClient {
     }
     this.scheduleAlignedValues();
     await this.deliverTransactionMessages();
+    await this.applyChargingLimits();
     this.reportedStationStatus = null;
     await this.syncStationStatus();
     for (const c of this.connectors.values()) {
@@ -1338,8 +1517,7 @@ export class OcppClient {
           reason,
           idTag: c.idTag || '000000'
         });
-        c.transactionId = null;
-        if (c.ev) c.ev.sessionEnded = true;
+        this.forgetTransaction(c);
         c.state = this.takeIdleState(c);
         continue;
       }
@@ -1538,7 +1716,7 @@ export class OcppClient {
         break;
 
       case 'RemoteStartTransaction':
-        await this.handleRemoteStart(uniqueId, payload as { connectorId?: number; idTag: string });
+        await this.handleRemoteStart(uniqueId, payload as RemoteStartPayload);
         break;
 
       case 'Reset': {
@@ -1585,6 +1763,20 @@ export class OcppClient {
         this.handleCancelReservation(uniqueId, payload as { reservationId: number });
         break;
 
+      case 'SetChargingProfile':
+        this.sendCallResult(uniqueId, this.applySetChargingProfile(
+          payload as { connectorId: number; csChargingProfiles: ChargingProfile }), 'SetChargingProfile.CALLRESULT');
+        break;
+
+      case 'ClearChargingProfile':
+        this.sendCallResult(uniqueId, this.applyClearChargingProfile(payload), 'ClearChargingProfile.CALLRESULT');
+        break;
+
+      case 'GetCompositeSchedule':
+        this.sendCallResult(uniqueId, this.applyGetCompositeSchedule(
+          payload as { connectorId: number; duration: number; chargingRateUnit?: ChargingRateUnit }), 'GetCompositeSchedule.CALLRESULT');
+        break;
+
       default:
         this.sendCallError(uniqueId, 'NotSupported', `Unsupported action: ${action}`);
     }
@@ -1619,7 +1811,7 @@ export class OcppClient {
     return false;
   }
 
-  private async handleRemoteStart(uniqueId: string, payload: { connectorId?: number; idTag: string }) {
+  private async handleRemoteStart(uniqueId: string, payload: RemoteStartPayload) {
     const reply = (status: 'Accepted' | 'Rejected') =>
       this.sendCallResult(uniqueId, { status }, 'RemoteStartTransaction.CALLRESULT');
 
@@ -1636,7 +1828,7 @@ export class OcppClient {
       }
       reply('Accepted');
       if (!await this.waitForCar(c)) return;
-      await this.beginTransaction(c, payload.idTag);
+      await this.beginTransaction(c, payload.idTag, this.profileFrom(payload));
     });
   }
 
@@ -1673,8 +1865,15 @@ export class OcppClient {
     return c.state === ConnectorState.Faulted || c.state === ConnectorState.Unavailable;
   }
 
-  private connectorForRemoteStart(payload: { connectorId?: number; idTag: string }): Connector | null {
+  /** The profile to use for the new transaction. A charger without smart charging ignores it, as OCPP prescribes. */
+  private profileFrom(payload: RemoteStartPayload): ChargingProfile | undefined {
+    return isActionAllowed(this.brandProfile, 'SetChargingProfile') ? payload.chargingProfile : undefined;
+  }
+
+  private connectorForRemoteStart(payload: RemoteStartPayload): Connector | null {
     if (this.isBootRefused()) return null;
+    const profile = this.profileFrom(payload);
+    if (profile && !(profile.chargingProfilePurpose === 'TxProfile' && this.isAcceptableProfile(profile))) return null;
     // Without a connectorId the charge point picks one itself: prefer one with a car waiting, then a free one
     const c = payload.connectorId != null
       ? this.connectors.get(payload.connectorId)
@@ -1717,7 +1916,7 @@ export class OcppClient {
    * Runs Preparing -> StartTransaction -> Charging. Frees the connector and rethrows if the call fails.
    * Returns false if the CSMS answered that the idTag is not accepted after all.
    */
-  private async beginTransaction(c: Connector, idTag: string): Promise<boolean> {
+  private async beginTransaction(c: Connector, idTag: string, chargingProfile?: ChargingProfile): Promise<boolean> {
     const reservationId = c.reservationId;
     this.clearReservation(c);
     c.idTag = idTag;
@@ -1730,9 +1929,10 @@ export class OcppClient {
     }
 
     let startRes: OcppPayload | null;
+    const startedAt = this.now();
     try {
       startRes = await this.requestStart(c, idTag, {
-        timestamp: this.now().toISOString(),
+        timestamp: startedAt.toISOString(),
         connectorId: c.id,
         meterStart: Math.round(c.meterValueWh),
         idTag,
@@ -1750,6 +1950,12 @@ export class OcppClient {
     }
 
     if (startRes) c.transactionId = typeof startRes.transactionId === 'number' ? startRes.transactionId : null;
+    if (c.transactionId != null) {
+      c.startedAt = startedAt.getTime();
+      if (chargingProfile && !this.installProfile(c.id, chargingProfile)) {
+        this.log.warn('No room for the charging profile of the RemoteStartTransaction');
+      }
+    }
 
     // A fault can hit while waiting for the CSMS; the transaction then ends right away
     if (this.statesBeforeStationFault) {
@@ -1764,12 +1970,14 @@ export class OcppClient {
 
     if (startRes && await this.endIfDeauthorized(c, startRes)) return false;
 
-    c.state = ConnectorState.Charging;
+    c.pausedByProfile = c.transactionId != null && this.isPausedByProfile(c);
+    c.state = c.pausedByProfile ? ConnectorState.SuspendedEVSE : ConnectorState.Charging;
     this.stationState = this.deriveStationState();
-    await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Charging));
+    await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
 
     if (c.transactionId != null) {
       this.startMeterLoop(c);
+      await this.applyChargingLimits();
     }
     await this.suspendIfFull(c);
     return true;
@@ -2030,6 +2238,7 @@ export class OcppClient {
   private stopTimers() {
     this.stopConnectionTimers();
     this.stopAlignedValues();
+    this.stopLimitTimer();
     for (const c of this.connectors.values()) this.stopMeterLoop(c);
   }
 
@@ -2080,8 +2289,10 @@ export class OcppClient {
     }
     if (state !== ConnectorState.Preparing) c.endCarWait?.(false);
     c.state = state;
+    c.pausedByProfile = false;
     this.stationState = this.deriveStationState();
     await this.safeCall('StatusNotification', this.statusPayload(connectorId, state, c.errorCode));
+    if (state === ConnectorState.Charging) await this.applyChargingLimits(); // a profile may still forbid it
   }
 
   public async setConnectorError(
@@ -2183,6 +2394,14 @@ export class OcppClient {
     });
   }
 
+  private forgetTransaction(c: Connector): void {
+    c.transactionId = null;
+    c.startedAt = undefined;
+    c.pausedByProfile = false;
+    this.profiles.endTransaction(c.id);
+    if (c.ev) c.ev.sessionEnded = true;
+  }
+
   /* ===========================
    * Internal: doStopConnector
    * =========================== */
@@ -2207,8 +2426,7 @@ export class OcppClient {
       }
     }
 
-    c.transactionId = null;
-    if (c.ev) c.ev.sessionEnded = true;
+    this.forgetTransaction(c);
     if (!becomesFaulted) {
       c.state = this.takeIdleState(c);
       this.stationState = this.deriveStationState();
@@ -2515,7 +2733,7 @@ export class OcppClient {
     return status === 'NotImplemented' ? { status, error: 'unsupported_requested_message' } : { status };
   }
 
-  public async applyRemoteStart(payload: { connectorId?: number; idTag: string }) {
+  public async applyRemoteStart(payload: RemoteStartPayload) {
     const c = this.connectorForRemoteStart(payload);
     if (!c) {
       return { status: 'Rejected' as const };
@@ -2525,7 +2743,7 @@ export class OcppClient {
       if (!await this.authorizeRemote(payload.idTag) || !await this.waitForCar(c)) {
         return { status: 'Rejected' as const };
       }
-      const started = await this.beginTransaction(c, payload.idTag);
+      const started = await this.beginTransaction(c, payload.idTag, this.profileFrom(payload));
       return { status: started ? 'Accepted' as const : 'Rejected' as const };
     });
   }

@@ -388,6 +388,29 @@ When shared, the charging connectors each get an equal part. What a car does not
 
 `phaseLoss()` and `overheating({ reduceToAmps })` apply to one connector, or to the whole station with `connectorId: 0`. Via the standalone server: `POST /control/power` with `shared`, or with a `connectorId` to limit that connector.
 
+### Smart charging
+
+The charger follows the charging profiles your CSMS sets with `SetChargingProfile`, so you can test load balancing:
+
+```typescript
+await charger.localStart();
+// ... your CSMS sends SetChargingProfile with a limit of 10 A
+await charger.waitForCall('SetChargingProfile');
+await vi.waitFor(() => expect(charger.getPower(1).amps).toBe(10));
+await charger.fastForward(60);          // follows the periods of the schedule
+charger.getChargingProfiles();          // [{ connectorId, profile }]
+```
+
+- `ChargePointMaxProfile` is divided over the charging connectors. A `TxProfile` replaces the `TxDefaultProfile` and disappears with its transaction. A default for one connector goes before the default for connector 0.
+- The highest `stackLevel` wins while its schedule covers the moment; otherwise the next one applies.
+- A limit of 0 suspends the transaction (`SuspendedEVSE`), and it resumes by itself when the limit rises.
+- Amps are per phase, watts are for all phases together. `numberPhases` reduces the phases. `Current.Offered` and `Power.Offered` report the limit.
+- `GetCompositeSchedule` combines the profiles with the limits of the hardware, but not with what other connectors use. Without a `chargingRateUnit` it answers in amps.
+- Daily and weekly schedules repeat in UTC, without daylight saving time. `minChargingRate` is accepted but has no effect.
+- At most 20 profiles of 48 periods, up to stack level 10. The CSMS can read this with `GetConfiguration`.
+
+The brands `peblar` and `etrel` answer `NotSupported`; adjust `brand-profiles.json` to change that. The standalone server has `POST /ocpp/cs/set-charging-profile`, `/clear-charging-profile` and `/get-composite-schedule`.
+
 ### Working offline
 
 During a network loss charging continues. `StartTransaction`, `StopTransaction` and `MeterValues` are kept and sent in order, with their original timestamps, as soon as the CSMS accepts the charger again.

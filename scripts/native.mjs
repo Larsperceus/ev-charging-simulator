@@ -1,6 +1,6 @@
 // node scripts/native.mjs build   builds the Rust program for this computer
 // node scripts/native.mjs check   makes sure that the package has it for every platform
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +26,11 @@ if (process.argv[2] === 'build') {
   chmodSync(target, 0o755);
   console.log(`Built ${target}`);
 } else if (process.argv[2] === 'check') {
+  // What npm really puts in the package, and not only what is in the folder
+  const [{ files }] = JSON.parse(execSync('npm pack --dry-run --json --ignore-scripts', { cwd: join(native, '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+  const packed = new Set(files.map(file => file.path));
   const wrong = Object.entries(PLATFORMS).filter(([platform, [start, processor]]) => {
+    if (!packed.has(`native/bin/${platform}/${nameFor(platform)}`)) return true;
     try {
       const program = readFileSync(join(native, 'bin', platform, nameFor(platform)));
       return !program.toString('hex', 0, 8).startsWith(start) || (processor && program.toString('hex', 18, 20) !== processor);
@@ -35,7 +39,7 @@ if (process.argv[2] === 'build') {
     }
   });
   if (wrong.length > 0) {
-    console.error(`native/bin has no valid program for: ${wrong.map(([platform]) => platform).join(', ')}\nThe release workflow on GitHub builds all of them.`);
+    console.error(`The package has no valid program for: ${wrong.map(([platform]) => platform).join(', ')}\nThe release workflow on GitHub builds all of them.`);
     process.exit(1);
   }
 } else {

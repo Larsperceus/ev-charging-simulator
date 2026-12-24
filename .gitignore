@@ -104,3 +104,7 @@ npm-shrinkwrap.json
 .eslintignore
 SECURITY.md.bak
 *.tgz
+
+# Rust. Not in native/.gitignore, because npm would then leave native/bin out of the package
+native/bin/
+native/target/

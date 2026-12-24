@@ -1,10 +1,10 @@
 /**
- * ACE Property Registry — modelled on a single-socket Alfen NG910 EVSE.
+ * ACE Property Registry — modelled on a single-socket Alfen NG910 EVSE, with made-up identifiers.
  *
  * The data structure mirrors the real `/api/prop` JSON response:
  *   { version, properties: [ { id, access, type, len, cat, value } ], offset, total }
  *
- * Categories known from the real device:
+ * Categories of such a device:
  *   generic, generic2, comm, ocpp, states, meter1, meter4, temp, accelero,
  *   display, leds, scn, MbusTCP
  *

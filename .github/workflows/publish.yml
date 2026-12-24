@@ -74,13 +74,28 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Pack
+        run: |
+          node scripts/native.mjs check
+          mkdir package && npm pack --pack-destination package
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: package/*.tgz
+
+      # With trusted publishing, so without a token. That only works for a package that exists on npm:
+      # the first version is published by hand, from the package that this workflow keeps.
       - name: Publish to npm
         run: |
           sed -i '/@larsperceus:registry/d' .npmrc
-          npm publish $DRY_RUN
-        env:
-          # Only needed when trusted publishing is not set up on npmjs.com
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          version="$(node -p "require('./package.json').version")"
+          if npm view "ev-charging-simulator@$version" version 2>/dev/null | grep -q .; then
+            echo "Version $version is already on npm"
+          else
+            npm publish package/*.tgz $DRY_RUN
+          fi
 
       - name: Setup Node.js for GitHub Packages
         uses: actions/setup-node@v4

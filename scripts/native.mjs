@@ -2,6 +2,7 @@
 // node scripts/native.mjs check   makes sure that the package has it for every platform
 import { execFileSync, execSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +19,10 @@ const PLATFORMS = {
 };
 
 if (process.argv[2] === 'build') {
-  execFileSync('cargo', ['build', '--release', '--locked'], { cwd: native, stdio: 'inherit' });
+  // Otherwise the program contains the folders of whoever built it, and with that their name
+  const flags = [[homedir(), '~'], [native, 'native']].map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
+  const env = { ...process.env, CARGO_ENCODED_RUSTFLAGS: flags.join('\x1f') };
+  execFileSync('cargo', ['build', '--release', '--locked'], { cwd: native, stdio: 'inherit', env });
   const platform = `${process.platform}-${process.arch}`;
   const target = join(native, 'bin', platform, nameFor(platform));
   mkdirSync(dirname(target), { recursive: true });

@@ -180,7 +180,7 @@ fn charger(entry: Value, defaults: &Map<String, Value>) -> Result<ChargerConfig,
 pub fn parse(text: &str, directory: &Path) -> Result<Config, String> {
     let raw: RawConfig = serde_json::from_str(text).map_err(|e| format!("Invalid load test: {e}"))?;
     if raw.thresholds.violations.is_some() {
-        return Err("The native engine does not check OCPP, so it cannot use thresholds.violations".into());
+        return Err("The native engine does not check OCPP, so it cannot use thresholds.violations. Use the engine \"node\"".into());
     }
     let ramp_up = raw.ramp_up.unwrap_or(50.0);
     for (name, value) in [("rampUp", ramp_up), ("session.minutes", raw.session.minutes), ("session.meterInterval", raw.session.meter_interval)] {

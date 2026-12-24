@@ -15,7 +15,7 @@ use tokio::{runtime::Builder, task::JoinSet, time::{sleep, sleep_until, timeout_
 const FINISH: Duration = Duration::from_secs(15);
 /// Above this, finding a free port takes the operating system so long that it slows down the test.
 const CHARGERS_PER_ADDRESS: usize = 14_000;
-const USAGE: &str = "Usage: ocpp-load <load-test.json> [--json] [--threads=<number>]\n\n--json     print the report as JSON\n--threads  how many processor cores to use, instead of what the test seems to need";
+const USAGE: &str = "Usage: ocpp-load <load-test.json, or - to read it from stdin> [--json] [--threads=<number>]\n\n--json     print the report as JSON\n--threads  how many processor cores to use, instead of what the test seems to need";
 
 /// Requests per second for one thread. A 13th generation i7 needs about 40% of a core for this.
 const REQUESTS_PER_THREAD: f64 = 20_000.0;
@@ -108,13 +108,14 @@ fn start() -> Result<bool, String> {
         match arg.strip_prefix("--threads=").map(str::parse) {
             Some(Ok(number)) if number > 0 => threads = Some(number),
             None if arg == "--json" => json = true,
-            None if !arg.starts_with('-') && file.is_none() => file = Some(arg),
+            None if (arg == "-" || !arg.starts_with('-')) && file.is_none() => file = Some(arg),
             _ => return Err(USAGE.into()),
         }
     }
     let file = file.ok_or(USAGE)?;
     let path = Path::new(file.as_str());
-    let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {file}: {e}"))?;
+    let text = if file == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(path) }
+        .map_err(|e| format!("Cannot read {file}: {e}"))?;
     let config = config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
     allow_open_files(config.chargers.len() as u64 + 64)?;
     let threads = threads.unwrap_or_else(|| threads_needed(&config));

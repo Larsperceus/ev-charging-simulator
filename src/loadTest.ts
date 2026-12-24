@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { Charger } from './charger.js';
+import { runNative } from './nativeEngine.js';
 import { createPool, type PoolList, type PoolOptions } from './pool.js';
 import { logger } from './utils/logger.js';
 
@@ -51,6 +52,18 @@ export type LoadTestConfig = {
   /** Your own behaviour per charger instead of `session`, over and over. Only in code. */
   scenario?: (charger: Charger, context: LoadContext) => Promise<unknown>;
   thresholds?: LoadThresholds;
+  /** IP addresses of this computer to divide the chargers over. Only for the native engine. */
+  localAddresses?: string[];
+};
+
+/** 'node' can do everything. 'native' is a program in Rust: less memory and processor time, but only fixed sessions. */
+export type LoadEngine = 'node' | 'native';
+
+export type LoadTestOptions = {
+  /** Default 'node'. */
+  engine?: LoadEngine;
+  /** Show the progress of the native engine on stderr. Default false. */
+  progress?: boolean;
 };
 
 export type LoadTimings = { count: number; failed: number; p50: number; p95: number; p99: number; max: number };
@@ -80,7 +93,7 @@ export type LoadReport = {
 };
 
 const KEYS = {
-  config: ['chargers', 'csmsUrl', 'defaults', 'rampUp', 'duration', 'session', 'scenario', 'thresholds'],
+  config: ['chargers', 'csmsUrl', 'defaults', 'rampUp', 'duration', 'session', 'scenario', 'thresholds', 'localAddresses'],
   session: ['minutes', 'meterInterval', 'pause', 'idTags'],
   thresholds: ['p50', 'p95', 'p99', 'errors', 'violations'],
 };
@@ -161,6 +174,7 @@ async function readConfig(source: string | LoadTestConfig): Promise<LoadTestConf
   checkKeys('config', config);
   checkKeys('session', config.session);
   checkKeys('thresholds', config.thresholds);
+  if ('localAddresses' in config) throw new Error('localAddresses only works with the native engine');
   if (config.chargers === undefined) throw new Error('A load test needs chargers');
   if (config.session && config.scenario) throw new Error('Use either session or scenario');
   checkNumber('rampUp', config.rampUp, 0, true);
@@ -175,18 +189,31 @@ async function readConfig(source: string | LoadTestConfig): Promise<LoadTestConf
  * Lets many chargers use the CSMS at the same time and measures how it responds.
  * Takes a config or the path of a JSON file. Only for a test environment that is meant for this.
  */
-export async function loadTest(source: string | LoadTestConfig): Promise<LoadReport> {
-  const { chargers, csmsUrl, defaults, rampUp = 50, duration, session = {}, scenario, thresholds = {} } = await readConfig(source);
+export async function loadTest(source: string | LoadTestConfig, { engine = 'node', progress }: LoadTestOptions = {}): Promise<LoadReport> {
+  if (engine === 'native') return runNative(source, { progress });
+  const config = await readConfig(source);
+  // Thousands of chargers each logging their connection would slow down the test itself
+  if (quietTests++ === 0) normalLevel = logger.level;
+  if (!process.env.LOG_LEVEL) logger.level = 'silent';
+  try {
+    return await runInNode(config);
+  } finally {
+    if (--quietTests === 0) logger.level = normalLevel;
+  }
+}
+
+let quietTests = 0;
+let normalLevel = logger.level;
+
+async function runInNode(config: LoadTestConfig): Promise<LoadReport> {
+  const { chargers, csmsUrl, defaults, rampUp = 50, duration, session = {}, scenario, thresholds = {} } = config;
   const durationMs = parseDuration(duration);
   const { minutes = 5, meterInterval = 10, pause = 5, idTags = [] } = session;
 
-  // Thousands of chargers each logging their connection would slow down the test itself
-  const { level } = logger;
-  if (!process.env.LOG_LEVEL) logger.level = 'silent';
   const pool = await createPool(chargers, {
     csmsUrl,
     defaults: { keepMessages: 100, ...defaults, meter: { interval: meterInterval, ...defaults?.meter } },
-  }).finally(() => { logger.level = level; });
+  });
 
   const requests = new Timings();
   const connections = new Timings();

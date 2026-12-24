@@ -4,7 +4,7 @@
 
 **Please do not open public issues for security vulnerabilities.**
 
-Instead, email details to: **security@example.com** (or use GitHub's private vulnerability reporting if available)
+Instead, use [private vulnerability reporting](https://github.com/Larsperceus/ev-charging-simulator/security/advisories/new) on GitHub.
 
 Include:
 - Description of the vulnerability
@@ -268,7 +268,7 @@ This project aims for:
 
 ## Security Contacts
 
-- **📧 Email:** security@example.com
+- **🔒 Report privately:** https://github.com/Larsperceus/ev-charging-simulator/security/advisories/new
 - **🐛 GitHub:** Use private vulnerability report
 - **💬 Discussions:** GitHub Discussions board
 

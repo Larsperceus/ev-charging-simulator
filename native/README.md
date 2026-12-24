@@ -4,9 +4,17 @@ The load test of [ev-charging-simulator](../README.md#load-testing) as a small R
 
 Only use it on a test environment that is meant for this, with charger ids and cards that your CSMS knows.
 
+It comes with the npm package, so you do not need Rust:
+
 ```bash
-cargo build --release
-./target/release/ocpp-load load-test.json          # --json for a report to process further
+npx ev-charging-simulator load load-test.json
+```
+
+Or without Node.js, for example on a Raspberry Pi 1 or Zero: download `ocpp-load` for your computer from the [releases](https://github.com/Larsperceus/ev-charging-simulator/releases).
+
+```bash
+chmod +x ocpp-load-linux-arm
+./ocpp-load-linux-arm load-test.json          # --json for a report to process further
 ```
 
 It exits with 0 when the test passed, 1 when it did not, and 2 when it could not run.
@@ -42,15 +50,11 @@ Behind a router that translates addresses (NAT), the router needs a port for eve
 
 **Open files.** Every charger is an open file. If the limit is too low, the program says so.
 
-## Raspberry Pi
+## Building it
 
-Building on the Pi itself is the easiest, with a 64-bit system, Rust and `gcc`. Without `wss://` it can also be built elsewhere, without any other tools:
+With Rust and a C compiler: `npm run build:native` in the root of the repository, which puts the program where the npm package looks for it. Without `wss://`, no C compiler is needed: `cargo build --release --no-default-features`.
 
-```bash
-rustup target add aarch64-unknown-linux-musl
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --release --no-default-features --target aarch64-unknown-linux-musl
-```
+The program for `linux-arm` works on every Raspberry Pi with a 32-bit system, and the one for `linux-arm64` on those with a 64-bit system. Both work on any distribution.
 
 ## Trying it without a CSMS
 

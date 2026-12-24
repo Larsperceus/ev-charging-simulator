@@ -6,21 +6,30 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish to npm'
+        description: 'Publish for real (false only tries it)'
         required: true
+        default: 'false'
         type: choice
         options:
           - 'true'
           - 'false'
 
 permissions:
-  contents: write
-  id-token: write
-  packages: write
+  contents: read
 
 jobs:
+  native:
+    uses: ./.github/workflows/native.yml
+
   publish:
+    needs: native
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != 'true' && '--dry-run' || '' }}
 
     steps:
       - name: Checkout code
@@ -32,8 +41,32 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Check that the tag is the version of the package
+        if: github.event_name == 'release'
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+
       - name: Install dependencies
         run: npm ci
+
+      - name: Download the native programs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native/bin
+
+      - name: Put the native programs in place
+        run: |
+          mkdir assets
+          for folder in native/bin/native-*; do
+            platform="${folder#native/bin/native-}"
+            mv "$folder" "native/bin/$platform"
+            chmod +x "native/bin/$platform"/*
+            for file in "native/bin/$platform"/*; do
+              case "$file" in *.exe) end=.exe ;; *) end= ;; esac
+              cp "$file" "assets/ocpp-load-$platform$end"
+            done
+          done
+          (cd assets && sha256sum * > SHA256SUMS)
 
       - name: Build
         run: npm run build
@@ -44,7 +77,10 @@ jobs:
       - name: Publish to npm
         run: |
           sed -i '/@larsperceus:registry/d' .npmrc
-          npm publish
+          npm publish $DRY_RUN
+        env:
+          # Only needed when trusted publishing is not set up on npmjs.com
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Setup Node.js for GitHub Packages
         uses: actions/setup-node@v4
@@ -54,25 +90,13 @@ jobs:
 
       - name: Publish to GitHub Packages
         run: |
-          npm pkg set name=@larsperceus/ev-charging-simulator
-          npm publish
+          npm pkg set name=@larsperceus/ev-charging-simulator publishConfig.registry=https://npm.pkg.github.com
+          npm publish $DRY_RUN
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create GitHub Release Assets
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v1
+      - name: Add the native programs to the release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          files: |
-            dist/**/*
-            package.json
-            README.md
-            LICENSE
-
-      - name: Notify on success
-        if: success()
-        run: echo "Package published successfully to npm and GitHub Packages!"
-
-      - name: Notify on failure
-        if: failure()
-        run: echo "Package publication failed" && exit 1
+          files: assets/*

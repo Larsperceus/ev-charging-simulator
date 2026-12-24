@@ -84,3 +84,19 @@ jobs:
       - name: Test the Rust load generator
         run: cargo test --locked
         working-directory: native
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Test it as part of the package
+        run: |
+          npm ci
+          npm run build
+          npm run build:native
+          npx vitest run nativeEngine
+
+  native-platforms:
+    uses: ./.github/workflows/native.yml

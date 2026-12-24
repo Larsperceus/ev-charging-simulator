@@ -49,16 +49,21 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "ev-charging-simulator": "dist/cli.js"
+  },
   "files": [
     "dist/**/*",
     "!dist/**/__tests__/**",
+    "native/bin",
     "brand-profiles.json",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "prepublishOnly": "npm run build",
+    "prepublishOnly": "npm run build && node scripts/native.mjs check",
     "build": "tsc",
+    "build:native": "node scripts/native.mjs build",
     "bundle:exe": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --minify --legal-comments=none --outfile=build/charger-service.cjs",
     "start": "node dist/index.js",
     "test": "vitest run",

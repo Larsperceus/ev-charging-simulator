@@ -641,7 +641,27 @@ await loadTest({
 
 The report has the response times per action, errors, violations of OCPP and sessions. All chargers run in one process: if this computer cannot keep up, `simulatorDelayMs` is high and the report warns that the response times are not reliable. Chargers remember only their last 100 messages here; change that with `keepMessages` in `defaults`.
 
-For tens of thousands of chargers, or on a Raspberry Pi, there is a [program in Rust](native/README.md) that runs the same JSON file with much less memory.
+### Many chargers, or a small computer
+
+The package also contains the load test as a program in Rust. It runs the same JSON file with far less memory: 100,000 chargers took 290 MB on a laptop, and 1,000 chargers 3 MB. You do not need Rust for it.
+
+```bash
+npx ev-charging-simulator load load-test.json
+```
+
+```typescript
+const report = await loadTest('./load-test.json', { engine: 'native' });
+```
+
+| | `node` | `native` |
+|---|---|---|
+| Default for | `loadTest()` | the command line |
+| Your own `scenario`, `tls` and `meter` | yes | no |
+| Checks the CSMS against OCPP 1.6 | yes | no |
+| Requests from the CSMS, such as `RemoteStartTransaction` | carried out | refused |
+| `localAddresses`, needed above about 10,000 chargers | no | yes |
+
+It is there for Windows and Linux (x64), macOS, and Raspberry Pi (32 and 64-bit). [More about its limits and network settings](https://github.com/Larsperceus/ev-charging-simulator/blob/main/native/README.md).
 
 ---
 

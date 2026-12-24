@@ -13,7 +13,7 @@ export { ChargerPool, chargerFixtures, createPool, poolFixture } from './pool.js
 export type { ChargerSelector, Fixture, FixtureOptions, NamedChargers, PoolList, PoolOptions, PoolWorker } from './pool.js';
 
 export { formatLoadReport, loadTest } from './loadTest.js';
-export type { LoadContext, LoadReport, LoadSession, LoadTestConfig, LoadThresholds, LoadTimings } from './loadTest.js';
+export type { LoadContext, LoadEngine, LoadReport, LoadSession, LoadTestConfig, LoadTestOptions, LoadThresholds, LoadTimings } from './loadTest.js';
 
 export type { EvseConfigEntry } from './evseConfig.js';
 export { loadEvseConfig } from './evseConfig.js';

@@ -24,5 +24,13 @@ describe('npm package tarball integration', () => {
     expect(typeof imported.createChargers).toBe('function');
     expect(typeof imported.loadChargersFromConfig).toBe('function');
     expect(imported.ConnectorState.Charging).toBe('Charging');
+
+    // From another directory, as a user of the package would
+    fs.writeFileSync(path.join(tmpDir, 'brand.mjs'), `
+      import { loadChargersFromConfig } from 'ev-charging-simulator';
+      const [charger] = await loadChargersFromConfig([{ evseId: 'A', brand: 'alfen' }]);
+      process.stdout.write('brand=' + charger.brandProfile?.name);
+    `);
+    expect(execSync('node brand.mjs', { cwd: tmpDir }).toString()).toContain('brand=alfen');
   });
 });

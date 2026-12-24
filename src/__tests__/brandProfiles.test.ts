@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readFile, writeFile, unlink } from 'fs/promises';
 import { resolve } from 'path';
 import {
@@ -39,6 +39,15 @@ describe('brand profiles', () => {
     expect(config).toBeTruthy();
     expect(config?.brands.alfen).toBeTruthy();
     expect(config?.brands.peblar).toBeTruthy();
+  });
+
+  it('uses the packaged profiles when the working directory has none', async () => {
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(resolve(configPath, '../src'));
+    try {
+      expect((await loadBrandProfiles())?.brands.alfen).toBeTruthy();
+    } finally {
+      cwd.mockRestore();
+    }
   });
 
   it('selects a profile and enforces action rules', async () => {

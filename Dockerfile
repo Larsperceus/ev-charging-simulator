@@ -19,6 +19,7 @@ RUN npm run build
 # Copy EVSE config files (supports includes)
 COPY evse-config.json ./
 COPY evse-config ./evse-config
+COPY brand-profiles.json ./
 
 # Remove dev dependencies and source files to reduce image size
 RUN rm -rf src tsconfig.json node_modules && \

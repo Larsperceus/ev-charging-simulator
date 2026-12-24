@@ -1,5 +1,6 @@
 import { readFile } from 'fs/promises';
 import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { logger } from './utils/logger.js';
 
 type UnknownRecord = Record<string, unknown>;
@@ -115,10 +116,28 @@ export function normalizeBrandProfilesConfig(input: unknown): BrandProfilesConfi
   };
 }
 
-export async function loadBrandProfiles(): Promise<BrandProfilesConfig | null> {
-  const configPath = resolve(process.cwd(), 'brand-profiles.json');
+/** The profiles that ship with this package; import.meta.url is empty in the bundled executable. */
+function packagedProfilesPath(): string | null {
+  return import.meta.url ? fileURLToPath(new URL('../brand-profiles.json', import.meta.url)) : null;
+}
+
+/** Reads a file, or returns null if it does not exist. */
+async function readIfPresent(path: string): Promise<string | null> {
   try {
-    const raw = await readFile(configPath, 'utf8');
+    return await readFile(path, 'utf8');
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** Uses brand-profiles.json from the working directory, or else the one that ships with this package. */
+export async function loadBrandProfiles(): Promise<BrandProfilesConfig | null> {
+  try {
+    const packaged = packagedProfilesPath();
+    const raw = await readIfPresent(resolve(process.cwd(), 'brand-profiles.json'))
+      ?? (packaged ? await readIfPresent(packaged) : null);
+    if (raw === null) return null;
     const parsed = JSON.parse(raw) as unknown;
     const normalized = normalizeBrandProfilesConfig(parsed);
     if (!normalized) {
@@ -127,7 +146,6 @@ export async function loadBrandProfiles(): Promise<BrandProfilesConfig | null> {
     }
     return normalized;
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
     logger.warn(`Failed to load brand-profiles.json: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }

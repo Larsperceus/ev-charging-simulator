@@ -13,7 +13,11 @@ import type { TrafficEvent } from './trafficBus.js';
 
 const DEFAULT_CSMS_URL = 'ws://localhost:9000/ocpp1.6';
 
-export type ChargerProperties = EvseConfigEntry & { tls?: TlsOptions };
+export type ChargerProperties = EvseConfigEntry & {
+  tls?: TlsOptions;
+  /** How many messages to remember. Default 10000. */
+  keepMessages?: number;
+};
 
 export type ChargerOptions = {
   csmsUrl?: string;
@@ -108,6 +112,8 @@ export class Charger {
     this.client.requirePlugIn = properties.requirePlugIn === true;
     this.client.auth = properties.auth ?? null;
     this.client.tls = properties.tls ?? {};
+
+    if (properties.keepMessages !== undefined) this.client.messages.limit = Math.max(1, properties.keepMessages);
 
     if (properties.meter) {
       this.client.configureMeter(properties.meter);

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `withChargers()` in `ev-charging-simulator/playwright`: every charger is a typed Playwright fixture with its own name, as in `async ({ left, right }) => ...`. `chargerFixtures()` does the same for Vitest.
+- `loadTest()`: many chargers at the same time from code or a JSON file, with ramp-up, response times per action, thresholds and a report.
+- A config file can be just a list of chargers or evseIds. New properties `keepMessages` and `meter.interval`.
 - Matchers for Playwright, Vitest and Jest: `toBeCharging()`, `toHaveStatus()`, `toHaveReceived()` and `toHaveSent()`.
 - `getProtocolViolations()`: checks all requests and answers of the CSMS against OCPP 1.6. Fixtures fail the test on a violation with `strict: true`.
 - The Playwright report of a failed test contains the OCPP traffic of its chargers. `charger.transcript()` gives it as text, and a `TrafficEvent` of a CALLERROR has its `error`.

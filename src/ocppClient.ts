@@ -165,6 +165,8 @@ export type MeterOptions = {
   startWh?: number;
   /** Random spread on consumption; 0 makes it exact. Default 0.1 (plus or minus 10%). */
   variation?: number;
+  /** Seconds between MeterValues: the initial MeterValueSampleInterval. Default 5. */
+  interval?: number;
   /** Set to false to stop the periodic growth and MeterValues, and drive the meter yourself. */
   auto?: boolean;
   /** Initial value of MeterValuesSampledData. */
@@ -219,9 +221,12 @@ const BOOLEAN_KEYS = [
 
 type RemoteStartPayload = { connectorId?: number; idTag: string; chargingProfile?: ChargingProfile };
 
+/** 'error' is a CALLERROR; 'lost' means that the connection dropped before the answer. */
+export type RequestOutcome = 'ok' | 'error' | 'timeout' | 'lost';
+
 type PendingRequest = {
   resolve: (payload: OcppPayload) => void;
-  reject: (error: Error) => void;
+  reject: (error: Error, outcome?: RequestOutcome) => void;
   timeout: NodeJS.Timeout;
   action: string;
 };
@@ -281,6 +286,8 @@ export class OcppClient {
 
   public readonly messages = new MessageLog();
   private violations: ProtocolViolation[] = [];
+  /** Called for every request to the CSMS that was sent, with its response time. */
+  public onRequestDone: ((request: { action: string; ms: number; outcome: RequestOutcome }) => void) | null = null;
   public readonly simulate = new ChargerSimulator(this);
   private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
@@ -580,6 +587,11 @@ export class OcppClient {
       this.meterVariation = options.variation;
     }
     if (options.auto !== undefined) this.meterAuto = options.auto;
+    if (options.interval !== undefined) {
+      if (!(options.interval > 0 && Number.isFinite(options.interval))) throw new RangeError('meter.interval must be greater than 0');
+      this.configuration.get('MeterValueSampleInterval')!.value = String(options.interval);
+      this.applyConfiguration('MeterValueSampleInterval', String(options.interval));
+    }
     if (options.measurands) {
       const value = options.measurands.join(',');
       if (!this.areMeasurandsSupported(value)) throw new RangeError(`Unsupported measurand in: ${value}`);
@@ -1565,9 +1577,12 @@ export class OcppClient {
     return new Promise((resolve, reject) => {
       const uniqueId = this.newId();
       const frame: CallFrame = [2, uniqueId, action, payload];
+      const sentAt = performance.now();
+      const done = (outcome: RequestOutcome) => this.onRequestDone?.({ action, ms: performance.now() - sentAt, outcome });
       const t = setTimeout(() => {
         if (this.pending.has(uniqueId)) {
           this.pending.delete(uniqueId);
+          done('timeout');
           reject(new Error(`${action} timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
@@ -1577,10 +1592,12 @@ export class OcppClient {
         timeout: t,
         resolve: (result: OcppPayload) => {
           clearTimeout(t);
+          done('ok');
           resolve(result);
         },
-        reject: (error: Error) => {
+        reject: (error: Error, outcome: RequestOutcome = 'lost') => {
           clearTimeout(t);
+          done(outcome);
           reject(error);
         }
       });
@@ -1697,7 +1714,7 @@ export class OcppClient {
       const pending = this.pending.get(uniqueId);
       if (pending) {
         this.recordViolations('answer', pending.action, checkErrorCode(errorCode), msg);
-        pending.reject(new Error(`${pending.action} failed: ${errorCode} ${errorDescription}`));
+        pending.reject(new Error(`${pending.action} failed: ${errorCode} ${errorDescription}`), 'error');
         this.pending.delete(uniqueId);
       } else {
         this.log.warn(`⚠️ Unsolicited CALLERROR id=${uniqueId}: ${errorCode}`);

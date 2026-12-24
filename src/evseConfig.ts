@@ -113,7 +113,11 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
   const configPath = customPath ? resolve(customPath) : resolve(process.cwd(), 'evse-config.json');
   try {
     const raw = await readFile(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as EvseConfigFile;
+    const content = JSON.parse(raw) as EvseConfigFile | Array<string | Record<string, unknown>>;
+    // Also just a list, e.g. exported from a CSMS: ["EV-1", { "evseId": "EV-2" }]
+    const parsed: EvseConfigFile = Array.isArray(content)
+      ? { evses: content.map(entry => (typeof entry === 'string' ? { evseId: entry } : entry)) }
+      : content;
     const baseDir = dirname(configPath);
     const includes = Array.isArray(parsed?.includes) ? parsed.includes.filter(path => typeof path === 'string' && path.trim().length > 0) as string[] : [];
 

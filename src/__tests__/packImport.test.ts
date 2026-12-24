@@ -17,7 +17,7 @@ describe('npm package tarball integration', () => {
     expect(fs.existsSync(tarballPath)).toBe(true);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-charge-sim-'));
-    execSync(`npm install --no-save "${tarballPath}"`, { cwd: tmpDir, stdio: 'pipe' });
+    execSync(`npm install --no-save --prefer-offline --no-audit --no-fund "${tarballPath}"`, { cwd: tmpDir, stdio: 'pipe' });
 
     const imported = await import(pathToFileURL(path.join(tmpDir, 'node_modules', 'ev-charging-simulator', 'dist', 'public.js')).href);
     expect(typeof imported.Charger).toBe('function');
@@ -39,5 +39,5 @@ describe('npm package tarball integration', () => {
       process.stdout.write('fixture=' + typeof poolFixture);
     `);
     expect(execSync('node plain.cjs', { cwd: tmpDir }).toString()).toContain('fixture=function');
-  });
+  }, 60_000); // installs the dependencies
 });

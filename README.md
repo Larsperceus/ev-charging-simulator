@@ -593,6 +593,56 @@ On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
 
 ---
 
+## Load testing
+
+`loadTest()` lets many chargers use your CSMS at the same time and measures how it responds. Only use it on a test environment that is meant for this, with charger ids and cards that your CSMS knows.
+
+```json
+{
+  "chargers": "./chargers.json",
+  "csmsUrl": "ws://test-csms:9000/ocpp1.6",
+  "rampUp": 50,
+  "duration": "10m",
+  "session": { "minutes": 5, "meterInterval": 10, "idTags": ["CARD-1", "CARD-2"] },
+  "thresholds": { "p95": 500, "errors": 0.01 }
+}
+```
+
+```typescript
+import { formatLoadReport, loadTest } from 'ev-charging-simulator';
+
+const report = await loadTest('./load-test.json');   // or the same settings as an object
+console.log(formatLoadReport(report));
+process.exitCode = report.passed ? 0 : 1;
+```
+
+| Setting | Default | |
+|---|---|---|
+| `chargers` | | A number, a list, or a config file. The file can be just a list: `["EV-1", "EV-2"]` |
+| `rampUp` | `50` | New chargers per second |
+| `duration` | | How long to go on after the ramp-up: `90s`, `10m`, `1h` |
+| `session` | | What every connector does over and over: `minutes` (5), `meterInterval` in seconds (10), `pause` in seconds (5) and `idTags` |
+| `thresholds` | | `p50`, `p95` and `p99` in milliseconds, `errors` (0.01 is 1%) and `violations` of OCPP |
+| `defaults` | | Properties for all chargers, such as `connectors` or `auth` |
+
+Sessions run in real time, unlike `fastForward()`; the ones that are still running at the end are stopped, which is not measured. For other behaviour, give a `scenario` in code, which every charger repeats:
+
+```typescript
+await loadTest({
+  chargers: 500, csmsUrl, duration: '5m',
+  scenario: async (charger, { wait }) => {
+    await charger.localStart();
+    await wait(30_000);
+    await charger.simulate.networkLoss({ forMs: 5_000 });   // and comes back
+    await charger.stopConnector();
+  },
+});
+```
+
+The report has the response times per action, errors, violations of OCPP and sessions. All chargers run in one process: if this computer cannot keep up, `simulatorDelayMs` is high and the report warns that the response times are not reliable. Chargers remember only their last 100 messages here; change that with `keepMessages` in `defaults`.
+
+---
+
 ## Framework integration
 
 ### Playwright

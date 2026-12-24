@@ -51,6 +51,10 @@ const aceCompatEnabled =
 const defaultPort = isPackagedExecutable ? 443 : 3000;
 const parsedPort = Number(process.env.PORT);
 const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : defaultPort;
+// Only reachable from this machine by default, because the API can control the chargers.
+// ACE compatibility imitates a charger that other machines discover, so that one is open.
+const host = process.env.HOST?.trim() || (aceCompatEnabled ? '0.0.0.0' : '127.0.0.1');
+const isLocalOnly = host === 'localhost' || host === '::1' || host.startsWith('127.');
 const httpsEnabled =
   isPackagedExecutable
   && port === 443
@@ -339,12 +343,20 @@ async function startServer() {
     const server = createHttpServer();
     attachTrafficWss(server);
 
-    server.listen(port, () => {
+    server.listen(port, host, () => {
       const entries = [...clients.values()];
       const connectedCount = entries.filter(e => e.client.isConnected()).length;
-      logger.info(`🚀 Container ${containerId} ${serverScheme.toUpperCase()} server listening on port ${port}`);
+      logger.info(`🚀 Container ${containerId} ${serverScheme.toUpperCase()} server listening on ${host}:${port}`);
       logger.info(`📡 OCPP connection status: ${connectedCount}/${entries.length} connected`);
       logger.info(`🔍 OCPP traffic WebSocket: ws://localhost:${port}/ws/traffic  (filter: ?evseId=<id>)`);
+
+      if (isLocalOnly) {
+        logger.info('🔒 Only reachable from this machine. Set HOST=0.0.0.0 to open it to the network.');
+        return; // nothing to announce on the network
+      }
+      if (!apiSecret) {
+        logger.warn('The API is open to the network without a password. Set API_SECRET to protect it.');
+      }
 
       const lanIps = getLanIpv4Addresses();
       if (lanIps.length > 0) {
@@ -411,7 +423,7 @@ async function startServer() {
         res.writeHead(301, { Location: target });
         res.end();
       });
-      httpRedirect.listen(httpRedirectPort, () => {
+      httpRedirect.listen(httpRedirectPort, host, () => {
         logger.info(`HTTP redirect server listening on port ${httpRedirectPort} -> https://...:${port}`);
       }).on('error', (err: NodeJS.ErrnoException) => {
         if (err.code === 'EACCES') {

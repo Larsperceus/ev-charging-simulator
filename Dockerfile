@@ -34,6 +34,9 @@ RUN addgroup -g 1001 -S nodejs && \
 RUN chown -R charger:nodejs /app
 USER charger
 
+# Listen on all interfaces, or published ports cannot reach the service
+ENV HOST=0.0.0.0
+
 # Expose port (can be overridden by environment variable)
 EXPOSE 3000
 

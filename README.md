@@ -708,6 +708,9 @@ console.log(startTx?.payload);
 | Variable | Default | Description |
 |---|---|---|
 | `CSMS_URL` | `ws://localhost:9000/ocpp1.6` | Default CSMS endpoint when not set in constructor |
+| `HOST` | `127.0.0.1` | Address the standalone server listens on. `0.0.0.0` opens it to the network, which is the default in Docker and with `ACE_COMPAT` |
+| `PORT` | `3000` | Port of the standalone server |
+| `API_SECRET` | _(empty)_ | When set, requests that change something need `Authorization: Bearer <secret>` |
 | `CSMS_PASSWORD` | _(empty)_ | Basic Auth password for chargers of the standalone server without their own `auth` |
 | `ACE_LOGIN_PASSWORD` | _(empty)_ | Password for the ACE compatibility HTTP API |
 | `LOG_OCPP_TRAFFIC` | `false` | Set to `true` to log every OCPP frame to stdout |

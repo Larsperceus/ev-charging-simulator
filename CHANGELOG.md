@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The standalone server only listens on `127.0.0.1` by default.** Set `HOST=0.0.0.0` to reach it from other machines, preferably together with `API_SECRET`. The Docker image and ACE compatibility mode still listen on all interfaces.
+
+### Fixed
+- The brand profiles that ship with the package are found when it is installed with npm, and in the Docker image. Before, they were only read from the working directory. A `brand-profiles.json` there still takes precedence.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

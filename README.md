@@ -210,7 +210,7 @@ Returns the underlying `OcppClient`. Useful for lower-level control in tests (e.
 
 ### `createPool(source, options?): Promise<ChargerPool>`
 
-A group of chargers that you address by number, name or evseId.
+A group of chargers. In Playwright you probably want [`withChargers()`](#several-chargers).
 
 ```typescript
 import { createPool } from 'ev-charging-simulator';
@@ -221,22 +221,23 @@ const pool = await createPool({ left: 'EV-001', right: { connectors: 2 } }, {
 });
 await pool.connect();
 
-await pool.get('left').localStart();              // by name
-await pool.get(2).plugIn();                       // by number, starting at 1
+await pool.left.localStart();
+await pool.right.plugIn();
 await pool.each(charger => charger.charge());     // all at the same time
-await pool.pick(1, 3).each(c => c.localStart());  // some of them
+await pool.pick(pool.left).each(c => c.localStart());
 pool.filter(c => c.getState() === 'Available');   // a smaller pool
-const { left, right } = pool.byName;
 
 await pool.shutdown();
 ```
 
 | `source` | Chargers |
 |---|---|
+| `{ left: 'EV-1', right: { connectors: 2 } }` | `pool.left` and `pool.right`. Without an `evseId`, the name is used |
 | `3` | `EVSE-001`, `EVSE-002` and `EVSE-003` |
 | `['EV-1', { evseId: 'EV-2', connectors: 2 }]` | By id, or with properties |
-| `{ left: 'EV-1', right: { connectors: 2 } }` | By name. Without an `evseId`, the name is used |
 | `'./evse-config.json'` | From a [config file](#loadchargersfromconfigsource-options-promisecharger), where an entry can have a `name` |
+
+Without names, use numbers: `pool.get(1)`, `pool.pick(1, 3)` or `const [first, second] = pool`. `get()` also finds a name or evseId from a config file.
 
 `each()` returns the results in order. If chargers fail, it waits for the others and throws one error that names them.
 
@@ -249,8 +250,8 @@ const powerLossWhileCharging = async (charger: Charger) => {
   await charger.waitForStatus('Available');
 };
 
-await powerLossWhileCharging(pool.get(1));
-await pool.pick(2, 3).each(powerLossWhileCharging);
+await powerLossWhileCharging(pool.left);
+await pool.each(powerLossWhileCharging);
 ```
 
 ---
@@ -606,36 +607,48 @@ test('CSMS shows active transaction', async ({ page, charger }) => {
 
 #### Several chargers
 
-`poolFixture()` creates the chargers, connects them and shuts them down after the test, also when the test fails. Give them names and TypeScript completes them:
+`withChargers()` turns every charger into a fixture with its own name. A test asks for the ones it needs; only those connect, and they are shut down afterwards, also when the test fails.
 
 ```typescript
 // fixtures.ts
 import { test as base } from '@playwright/test';
-import { poolFixture, type ChargerPool } from 'ev-charging-simulator';
+import { withChargers } from 'ev-charging-simulator/playwright';
 
-export const test = base.extend<{ chargers: ChargerPool<'left' | 'right'> }>({
-  chargers: poolFixture(
-    { left: 'EV-001', right: { evseId: 'EV-002', connectors: 2 } },
-    { csmsUrl: process.env.CSMS_URL },
-  ),
-});
+export const test = withChargers(base, {
+  left: 'EV-001',
+  right: { evseId: 'EV-002', connectors: 2 },
+}, { csmsUrl: process.env.CSMS_URL });
 ```
 
 ```typescript
-test('only the left charger is charging', async ({ page, chargers }) => {
-  await chargers.get('left').localStart();       // or chargers.get(1)
-  await chargers.get('right').charge({ connectorId: 2, minutes: 30 });
+test('only the left charger is charging', async ({ page, left, right }) => {
+  await left.localStart();
+  await right.charge({ connectorId: 2, minutes: 30 });
   // ...
 });
 ```
 
+The names are typed, so your editor completes them and a typo does not compile. Do not use the name of an existing fixture, such as `page`.
+
 Playwright runs test files in parallel, and two chargers with the same id push each other off the CSMS. Give every worker its own ids:
 
 ```typescript
-poolFixture(({ parallelIndex }) => ({ left: `W${parallelIndex}-LEFT`, right: `W${parallelIndex}-RIGHT` }))
+withChargers(base, ({ parallelIndex }) => ({
+  left: `W${parallelIndex}-LEFT`,
+  right: `W${parallelIndex}-RIGHT`,
+}))
 ```
 
-Use `[poolFixture(...), { scope: 'worker' }]` to keep the chargers connected for all tests of a worker. Pass `connect: false` to connect in the test itself. `poolFixture()` also works with `test.extend()` of Vitest, which has no worker numbers. In a project without `"type": "module"`, Node.js 20.19+ or 22.12+ is required.
+For a group without names, use `poolFixture()` with a number, a list or a config file:
+
+```typescript
+import { poolFixture, type ChargerPool } from 'ev-charging-simulator';
+
+export const test = base.extend<{ fleet: ChargerPool }>({ fleet: poolFixture(10) });
+// async ({ fleet }) => { await fleet.each(c => c.localStart()); }
+```
+
+Pass `connect: false` to connect in the test itself. In a project without `"type": "module"`, Node.js 20.19+ or 22.12+ is required. For Vitest, `chargerFixtures()` gives the same fixtures: `test.extend<{ left: Charger }>(chargerFixtures({ left: 'EV-001' }))`.
 
 ---
 

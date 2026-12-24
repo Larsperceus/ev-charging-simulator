@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, test } from 'vitest';
 import { WebSocketServer } from 'ws';
-import { createPool, poolFixture, type ChargerPool, type PoolOptions, type PoolSource } from '../public.js';
+import { chargerFixtures, createPool, poolFixture, type Charger, type ChargerPool, type PoolList, type PoolOptions } from '../public.js';
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -31,9 +31,9 @@ async function csms(refuse: string[] = []) {
   return { url, calls, by: (action: string) => calls.filter(c => c.action === action).map(c => c.id).sort() };
 }
 
-async function connected<Name extends string>(source: PoolSource<Name>, options: PoolOptions = {}, refuse?: string[]) {
+async function connected(source: PoolList, options: PoolOptions = {}, refuse?: string[]) {
   const server = await csms(refuse);
-  const pool = await createPool<Name>(source, { csmsUrl: server.url, ...options });
+  const pool = await createPool(source, { csmsUrl: server.url, ...options });
   cleanups.push(() => pool.shutdown());
   await pool.connect();
   return { pool, ...server };
@@ -54,12 +54,13 @@ describe('creating a pool', () => {
     expect(pool.get('B').getPower()).toMatchObject({ amps: 10, phases: 3 });
   });
 
-  it('takes names, which TypeScript knows', async () => {
+  it('makes every named charger a property that TypeScript knows', async () => {
     const pool = await createPool({ left: 'EV-1', right: { connectors: 2 } });
-    const { left, right } = pool.byName;
-    expect([left.evseId, right.evseId, pool.names]).toEqual(['EV-1', 'right', ['left', 'right']]);
+    expect([pool.left.evseId, pool.right.evseId, pool.names]).toEqual(['EV-1', 'right', ['left', 'right']]);
+    expect(pool.pick(pool.right).names).toEqual(['right']);
     // @ts-expect-error a typo in a name does not compile
-    expect(() => pool.get('lfet')).toThrow('No charger "lfet" in the pool. Available: 1 (left), 2 (right)');
+    expect(pool.lfet).toBeUndefined();
+    await expect(createPool({ each: 'EV-1' })).rejects.toThrow('cannot be called "each"');
   });
 
   it('reads a config file with names', async () => {
@@ -83,13 +84,13 @@ describe('creating a pool', () => {
 
 describe('using a pool', () => {
   it('addresses one charger by number, name or id', async () => {
-    const { pool, by } = await connected({ left: 'EV-1', right: 'EV-2' });
+    const { pool, by } = await connected(['EV-1', { evseId: 'EV-2', name: 'right' }]);
     await pool.get(1).localStart();
     expect(by('StartTransaction')).toEqual(['EV-1']);
     await pool.get('right').localStart();
     expect(by('StartTransaction')).toEqual(['EV-1', 'EV-2']);
-    expect((pool as ChargerPool).get('EV-2')).toBe(pool.get('right'));
-    expect(() => pool.get(0)).toThrow('No charger 0');
+    expect(pool.get('EV-2')).toBe(pool.get('right'));
+    expect(() => pool.get(0)).toThrow('No charger 0 in the pool. Available: 1 (EV-1), 2 (right)');
   });
 
   it('lets a selection do something together', async () => {
@@ -132,24 +133,26 @@ describe('charge()', () => {
   });
 });
 
-describe('poolFixture', () => {
+describe('fixtures', () => {
   it('connects, gives other chargers per worker, and always shuts down', async () => {
-    const { url } = await csms();
-    const fixture = poolFixture(({ parallelIndex }) => ({ left: `W${parallelIndex}-L` }), { csmsUrl: url });
-    let seen: ChargerPool<'left'> | undefined;
-    await expect(fixture({}, async pool => {
-      seen = pool;
-      expect(pool.get('left').evseId).toBe('W2-L');
-      expect(pool.get('left').isConnected()).toBe(true);
+    const { url, by } = await csms();
+    const { left } = chargerFixtures(
+      ({ parallelIndex }) => ({ left: `W${parallelIndex}-L`, right: `W${parallelIndex}-R` }), { csmsUrl: url });
+    let seen: Charger | undefined;
+    await expect(left({}, async charger => {
+      seen = charger;
+      expect([charger.evseId, charger.isConnected()]).toEqual(['W2-L', true]);
       throw new Error('test failed');
     }, { parallelIndex: 2 })).rejects.toThrow('test failed');
-    expect(seen?.get('left').isConnected()).toBe(false);
+    expect(seen?.isConnected()).toBe(false);
+    expect(by('BootNotification')).toEqual(['W2-L']); // the charger that was not asked for stays offline
   });
 
-  const extended = test.extend<{ pool: ChargerPool<'left' | 'right'> }>({
-    pool: poolFixture({ left: 'A', right: 'B' }, { connect: false }),
+  const extended = test.extend<{ left: Charger; right: Charger; pool: ChargerPool }>({
+    ...chargerFixtures({ left: 'A', right: 'B' }, { connect: false }),
+    pool: poolFixture(3, { connect: false }),
   });
-  extended('works with test.extend of Vitest', ({ pool }) => {
-    expect(pool.get('right').evseId).toBe('B');
+  extended('work with test.extend of Vitest', ({ right, pool }) => {
+    expect([right.evseId, pool.size]).toEqual(['B', 3]);
   });
 });

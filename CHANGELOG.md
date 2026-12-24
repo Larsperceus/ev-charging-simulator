@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.3.0] - 2026-12-24
 
 ### Added
-- `createPool()`: a group of chargers that you address by number, name or evseId, with `each()`, `pick()` and `filter()`. `poolFixture()` makes it a fixture for Playwright and Vitest.
+- `withChargers()` in `ev-charging-simulator/playwright`: every charger is a typed Playwright fixture with its own name, as in `async ({ left, right }) => ...`. `chargerFixtures()` does the same for Vitest.
+- `createPool()`: a group of chargers with typed names (`pool.left`), `each()`, `pick()` and `filter()`. `poolFixture()` makes it a fixture.
 - `charger.charge()`: a whole charging session in one call.
 - Config files accept `name` and `meter` per charger.
 - Smart Charging: `SetChargingProfile`, `ClearChargingProfile` and `GetCompositeSchedule`, and a profile in `RemoteStartTransaction`. Limits affect the power, meter values and status (`SuspendedEVSE` at 0). `getChargingProfiles()` shows what is installed. Available for the brands `generic` and `alfen`.

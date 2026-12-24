@@ -1,18 +1,18 @@
 import { loadChargersFromConfig, type Charger, type ChargerFleetLoadOptions, type ChargerProperties } from './charger.js';
 import { loadEvseConfig } from './evseConfig.js';
 
-/** Which charger: its number in the pool, starting at 1, or its name or evseId. */
-export type ChargerSelector<Name extends string = string> = number | Name;
-
 /**
  * - `3`: that many chargers, EVSE-001 and up
  * - `['EV-1', { evseId: 'EV-2', connectors: 2 }]`: by evseId or with properties
- * - `{ left: 'EV-1', right: { connectors: 2 } }`: by name; without an evseId the name is used
  * - `'./evse-config.json'`: from a config file, where an entry can have a `name`
  */
-export type PoolSource<Name extends string = string> = PoolList | PoolNames<Name>;
-type PoolList = number | string | ReadonlyArray<string | ChargerProperties>;
-type PoolNames<Name extends string> = Readonly<Record<Name, string | Partial<ChargerProperties>>>;
+export type PoolList = number | string | ReadonlyArray<string | ChargerProperties>;
+
+/** `{ left: 'EV-1', right: { connectors: 2 } }`: an evseId or properties by name. Without an evseId the name is used. */
+export type NamedChargers<Name extends string> = Readonly<Record<Name, string | Partial<ChargerProperties>>>;
+
+/** Which charger: its number in the pool starting at 1, its name or evseId, or the charger itself. */
+export type ChargerSelector = number | string | Charger;
 
 export type PoolOptions = Omit<ChargerFleetLoadOptions, 'connectors'> & {
   /** Properties for every charger that does not set them itself. */
@@ -32,7 +32,7 @@ function mergeDefaults(entry: ChargerProperties, defaults: PoolOptions['defaults
   };
 }
 
-async function readSource(source: PoolSource): Promise<ChargerProperties[]> {
+async function readList(source: PoolList): Promise<ChargerProperties[]> {
   if (typeof source === 'number') {
     if (!Number.isInteger(source) || source < 1) throw new RangeError('A pool needs at least 1 charger');
     return Array.from({ length: source }, (_, i) => ({ evseId: `EVSE-${String(i + 1).padStart(3, '0')}` }));
@@ -42,27 +42,40 @@ async function readSource(source: PoolSource): Promise<ChargerProperties[]> {
     if (entries.length === 0) throw new Error(`No chargers found in ${source}`);
     return entries;
   }
-  const entries = Array.isArray(source)
-    ? source.map(entry => (typeof entry === 'string' ? { evseId: entry } : entry))
-    : Object.entries(source).map(([name, entry]) => ({ evseId: name, ...(typeof entry === 'string' ? { evseId: entry } : entry), name }));
-  if (entries.length === 0) throw new RangeError('A pool needs at least 1 charger');
-  return entries;
+  return source.map(entry => (typeof entry === 'string' ? { evseId: entry } : entry));
 }
 
-/** Creates chargers that you can address by number or name. They are not connected yet. */
+function namedEntry(name: string, entry: string | Partial<ChargerProperties>): ChargerProperties {
+  return { evseId: name, ...(typeof entry === 'string' ? { evseId: entry } : entry), name };
+}
+
+/**
+ * Creates chargers as a group. They are not connected yet.
+ * With names, every charger is a property: `const pool = await createPool({ left: 'EV-1' }); pool.left`.
+ */
 export async function createPool(source: PoolList, options?: PoolOptions): Promise<ChargerPool>;
-export async function createPool<Name extends string>(source: PoolSource<Name>, options?: PoolOptions): Promise<ChargerPool<Name>>;
 export async function createPool<Name extends string>(
-  source: PoolSource<Name>,
+  source: NamedChargers<Name>, options?: PoolOptions): Promise<ChargerPool & Readonly<Record<Name, Charger>>>;
+export async function createPool(
+  source: PoolList | NamedChargers<string>,
   { defaults, ...options }: PoolOptions = {},
-): Promise<ChargerPool<Name>> {
-  const entries = (await readSource(source)).map(entry => mergeDefaults(entry, defaults));
+): Promise<ChargerPool> {
+  const isNamed = typeof source === 'object' && !Array.isArray(source);
+  const entries = (isNamed
+    ? Object.entries(source as NamedChargers<string>).map(([name, entry]) => namedEntry(name, entry))
+    : await readList(source as PoolList)).map(entry => mergeDefaults(entry, defaults));
+  if (entries.length === 0) throw new RangeError('A pool needs at least 1 charger');
+
   const chargers = await loadChargersFromConfig(entries, options);
-  return new ChargerPool<Name>(chargers.map((charger, i) => ({ name: entries[i].name ?? charger.evseId, charger })));
+  const pool = new ChargerPool(chargers.map((charger, i) => ({ name: entries[i].name ?? charger.evseId, charger })));
+  if (!isNamed) return pool;
+  const taken = pool.names.find(name => name in pool || name === 'then');
+  if (taken !== undefined) throw new Error(`A charger cannot be called "${taken}": the pool uses that name itself`);
+  return Object.assign(pool, Object.fromEntries(pool.names.map((name, i) => [name, chargers[i]])));
 }
 
 /** A group of chargers. Looping over it gives the chargers in order. */
-export class ChargerPool<Name extends string = string> implements Iterable<Charger> {
+export class ChargerPool implements Iterable<Charger> {
   public constructor(private readonly members: readonly Member[]) {
     const labels = members.flatMap(({ name, charger }) => [...new Set([name, charger.evseId])]);
     const duplicate = labels.find((label, i) => labels.indexOf(label) !== i);
@@ -73,40 +86,35 @@ export class ChargerPool<Name extends string = string> implements Iterable<Charg
     return this.members.length;
   }
 
-  public get names(): Name[] {
-    return this.members.map(({ name }) => name as Name);
-  }
-
-  /** For destructuring: `const { left, right } = pool.byName`. */
-  public get byName(): Record<Name, Charger> {
-    return Object.fromEntries(this.members.map(({ name, charger }) => [name, charger])) as Record<Name, Charger>;
+  public get names(): string[] {
+    return this.members.map(({ name }) => name);
   }
 
   public [Symbol.iterator](): Iterator<Charger> {
     return this.members.map(({ charger }) => charger)[Symbol.iterator]();
   }
 
-  /** `pool.get(1)` is the first charger, `pool.get('left')` the one with that name or evseId. */
-  public get(which: ChargerSelector<Name>): Charger {
+  /** `pool.get(1)` is the first charger. Also takes a name or evseId, e.g. from a config file. */
+  public get(which: ChargerSelector): Charger {
     return this.member(which).charger;
   }
 
-  /** A smaller pool with the same chargers: `pool.pick(1, 3)`. */
-  public pick(...which: ChargerSelector<Name>[]): ChargerPool<Name> {
-    return new ChargerPool<Name>(which.map(selector => this.member(selector)));
+  /** A smaller pool with the same chargers: `pool.pick(1, 3)` or `pool.pick(pool.left, pool.right)`. */
+  public pick(...which: ChargerSelector[]): ChargerPool {
+    return new ChargerPool(which.map(selector => this.member(selector)));
   }
 
-  public filter(matches: (charger: Charger, name: Name) => boolean): ChargerPool<Name> {
-    return new ChargerPool<Name>(this.members.filter(({ charger, name }) => matches(charger, name as Name)));
+  public filter(matches: (charger: Charger, name: string) => boolean): ChargerPool {
+    return new ChargerPool(this.members.filter(({ charger, name }) => matches(charger, name)));
   }
 
   /**
    * Lets all chargers do something at the same time and returns the results in order.
    * Waits for all of them, and then throws one error that tells which chargers failed.
    */
-  public async each<Result>(action: (charger: Charger, name: Name) => Result | Promise<Result>): Promise<Result[]> {
+  public async each<Result>(action: (charger: Charger, name: string) => Result | Promise<Result>): Promise<Result[]> {
     const outcomes = await Promise.allSettled(
-      this.members.map(async ({ charger, name }) => action(charger, name as Name)));
+      this.members.map(async ({ charger, name }) => action(charger, name)));
     const failures = outcomes.flatMap((outcome, i) =>
       (outcome.status === 'rejected' ? [{ name: this.members[i].name, reason: outcome.reason as unknown }] : []));
     if (failures.length > 0) {
@@ -129,13 +137,13 @@ export class ChargerPool<Name extends string = string> implements Iterable<Charg
     await this.each(charger => charger.shutdown());
   }
 
-  private member(which: ChargerSelector<Name>): Member {
+  private member(which: ChargerSelector): Member {
     const found = typeof which === 'number'
       ? this.members[which - 1]
-      : this.members.find(({ name, charger }) => name === which || charger.evseId === which);
+      : this.members.find(({ name, charger }) => name === which || charger.evseId === which || charger === which);
     if (!found) {
       const available = this.members.map(({ name }, i) => `${i + 1} (${name})`).join(', ');
-      throw new Error(`No charger ${JSON.stringify(which)} in the pool. Available: ${available || 'none'}`);
+      throw new Error(`No charger ${typeof which === 'object' ? which.evseId : JSON.stringify(which)} in the pool. Available: ${available || 'none'}`);
     }
     return found;
   }
@@ -144,35 +152,53 @@ export class ChargerPool<Name extends string = string> implements Iterable<Charg
 /** What Playwright tells about the worker that runs the test. */
 export type PoolWorker = { parallelIndex: number };
 
-export type PoolFixtureOptions = PoolOptions & {
+export type FixtureOptions = PoolOptions & {
   /** Set to false to connect in the test itself. Default true. */
   connect?: boolean;
 };
 
-export type PoolFixture<Name extends string> =
-  (context: {}, use: (pool: ChargerPool<Name>) => Promise<void>, worker?: PoolWorker) => Promise<void>;
+export type Fixture<Value> = (context: {}, use: (value: Value) => Promise<void>, worker?: PoolWorker) => Promise<void>;
+
+/** Both frameworks read the parameters from the source text and require the first to be destructured. */
+function fixture<Value>(
+  create: (worker: PoolWorker) => Promise<Value & { connect(): Promise<void>; shutdown(): Promise<void> }>,
+  connect: boolean,
+): Fixture<Value> {
+  // eslint-disable-next-line no-empty-pattern
+  return async ({}, use, worker) => {
+    const value = await create({ parallelIndex: worker?.parallelIndex ?? 0 });
+    try {
+      if (connect) await value.connect();
+      await use(value);
+    } finally {
+      await value.shutdown();
+    }
+  };
+}
 
 /**
  * A fixture for `test.extend()` of Playwright and Vitest: a connected pool that is shut down after the test.
  * Give a function to use other chargers in every parallel Playwright worker.
  */
-export function poolFixture(source: PoolList | ((worker: PoolWorker) => PoolList), options?: PoolFixtureOptions): PoolFixture<string>;
-export function poolFixture<Name extends string>(
-  source: PoolNames<Name> | ((worker: PoolWorker) => PoolNames<Name>), options?: PoolFixtureOptions): PoolFixture<Name>;
-export function poolFixture<Name extends string>(
-  source: PoolSource<Name> | ((worker: PoolWorker) => PoolSource<Name>),
-  { connect = true, ...options }: PoolFixtureOptions = {},
-): PoolFixture<Name> {
-  // Both frameworks read the parameters from the source text and require the first to be destructured
-  // eslint-disable-next-line no-empty-pattern
-  return async ({}, use, worker) => {
-    const pool = await createPool<Name>(
-      typeof source === 'function' ? source({ parallelIndex: worker?.parallelIndex ?? 0 }) : source, options);
-    try {
-      if (connect) await pool.connect();
-      await use(pool);
-    } finally {
-      await pool.shutdown();
-    }
-  };
+export function poolFixture(
+  source: PoolList | ((worker: PoolWorker) => PoolList),
+  { connect = true, ...options }: FixtureOptions = {},
+): Fixture<ChargerPool> {
+  return fixture(worker => createPool(typeof source === 'function' ? source(worker) : source, options), connect);
+}
+
+/**
+ * A fixture per charger, so a test asks for the ones it needs: `async ({ left, right }) => ...`.
+ * Only those connect. A function must return the same names for every worker.
+ */
+export function chargerFixtures<Name extends string>(
+  source: NamedChargers<Name> | ((worker: PoolWorker) => NamedChargers<Name>),
+  { connect = true, ...options }: FixtureOptions = {},
+): Record<Name, Fixture<Charger>> {
+  const read = (worker: PoolWorker) => (typeof source === 'function' ? source(worker) : source);
+  const names = Object.keys(read({ parallelIndex: 0 })) as Name[];
+  return Object.fromEntries(names.map(name => [name, fixture(async worker => {
+    const pool = await createPool([namedEntry(name, read(worker)[name])], options);
+    return pool.get(1);
+  }, connect)])) as Record<Name, Fixture<Charger>>;
 }

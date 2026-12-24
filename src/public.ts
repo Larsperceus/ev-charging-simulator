@@ -9,8 +9,8 @@ export type {
   ChargeResult,
 } from './charger.js';
 
-export { ChargerPool, createPool, poolFixture } from './pool.js';
-export type { ChargerSelector, PoolFixture, PoolFixtureOptions, PoolOptions, PoolSource, PoolWorker } from './pool.js';
+export { ChargerPool, chargerFixtures, createPool, poolFixture } from './pool.js';
+export type { ChargerSelector, Fixture, FixtureOptions, NamedChargers, PoolList, PoolOptions, PoolWorker } from './pool.js';
 
 export type { EvseConfigEntry } from './evseConfig.js';
 export { loadEvseConfig } from './evseConfig.js';

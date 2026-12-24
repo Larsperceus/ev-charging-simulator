@@ -458,7 +458,8 @@ These keys affect the behaviour when changed with `ChangeConfiguration`. Impossi
 | `ClockAlignedDataInterval`, `MeterValuesAlignedData` | `0` (off), energy | Values at fixed clock times, e.g. `900` for every quarter of an hour; also without a transaction, and during `fastForward()` |
 | `ConnectionTimeOut` | `60` | How long a start waits for a car, with `requirePlugIn` |
 | `AuthorizeRemoteTxRequests` | `true` | Send `Authorize` on a remote start |
-| `LocalPreAuthorize` | `false` | Start without `Authorize` for an idTag that was accepted before |
+| `LocalPreAuthorize` | `false` | Start without `Authorize` for an idTag that was accepted before, or is on the local list |
+| `LocalAuthListEnabled` | `true` | See [Local authorization list](#local-authorization-list) |
 | `LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId` | `true`, `false` | See [Working offline](#working-offline) |
 | `TransactionMessageAttempts`, `TransactionMessageRetryInterval` | `3`, `30` | See [Working offline](#working-offline) |
 | `StopTransactionOnEVSideDisconnect`, `StopTransactionOnInvalidId` | `true` | Stop or suspend the transaction |
@@ -505,7 +506,7 @@ charger.getChargingProfiles();          // [{ connectorId, profile }]
 - Daily and weekly schedules repeat in UTC, without daylight saving time. `minChargingRate` is accepted but has no effect.
 - At most 20 profiles of 48 periods, up to stack level 10. The CSMS can read this with `GetConfiguration`.
 
-The brands `peblar` and `etrel` answer `NotSupported`; adjust `brand-profiles.json` to change that. The standalone server has `POST /ocpp/cs/set-charging-profile`, `/clear-charging-profile` and `/get-composite-schedule`.
+The brands `peblar` and `etrel` answer `NotSupported`; adjust `brand-profiles.json` to change that. The standalone server has `POST /ocpp/cs/set-charging-profile`, `/clear-charging-profile`, `/get-composite-schedule`, `/send-local-list` and `/get-local-list-version`.
 
 ### Working offline
 
@@ -521,10 +522,28 @@ charger.getQueuedMessages();                                 // what the CSMS st
 await outage;
 ```
 
-- An offline start needs an idTag that was accepted before (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
+- An offline start needs an idTag that was accepted before or is on the [local list](#local-authorization-list) (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
 - A transaction started offline has a negative id until the CSMS assigns the real one.
 - If the CSMS answers `StopTransaction` with an error or not at all, it is sent again according to `TransactionMessageAttempts` and `TransactionMessageRetryInterval`. New transaction messages wait until then.
 - The queue lives in memory, so it is lost when the process ends.
+
+### Local authorization list
+
+Your CSMS can send cards in advance with `SendLocalList`, so that they also work while the charger is offline:
+
+```typescript
+await charger.waitForCall('SendLocalList');
+charger.getLocalList();                       // { version: 5, entries: [{ idTag: 'TAG-1', idTagInfo: { status: 'Accepted' } }] }
+
+const outage = charger.simulate.networkLoss();
+await charger.localStart(1, 'TAG-1');         // starts, without ever having been used here
+await charger.localStart(1, 'BLOCKED-TAG');   // { ok: false, reason: 'not_connected' }
+```
+
+- A `Differential` update needs a higher version than the current one, or else the answer is `VersionMismatch`. An entry without `idTagInfo` removes the card.
+- A card on the list that is blocked or expired never starts offline, even when `AllowOfflineTxForUnknownId` is `true`.
+- When the CSMS answers something else about a card than its own list says, the charger reports `LocalListConflict` for connector 0. So a list that is out of date shows up in your test.
+- The list holds up to 10,000 cards, 1,000 per message. The brands `peblar` and `etrel` do not support it.
 
 ### Cars with a battery
 

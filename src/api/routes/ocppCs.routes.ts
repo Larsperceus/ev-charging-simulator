@@ -1,5 +1,6 @@
 import express from 'express';
 import { validateCsCall } from '../../ocppSchemas.js';
+import type { SendLocalList } from '../../localList.js';
 import type { ChargingProfile, ChargingProfileFilter, ChargingRateUnit } from '../../smartCharging.js';
 
 type ParserInteger = (
@@ -33,6 +34,8 @@ export function registerOcppCsRoutes<TEntry extends {
     applyCancelReservation(payload: { reservationId: number }): { status: string; error?: string; message?: string };
     applySetChargingProfile(payload: { connectorId: number; csChargingProfiles: ChargingProfile }): { status: string };
     applyClearChargingProfile(payload: ChargingProfileFilter): { status: string };
+    applySendLocalList(payload: SendLocalList): { status: string };
+    applyGetLocalListVersion(): { listVersion: number };
     applyGetCompositeSchedule(payload: { connectorId: number; duration: number; chargingRateUnit?: ChargingRateUnit }): { status: string };
   };
 }>(params: {
@@ -311,6 +314,20 @@ export function registerOcppCsRoutes<TEntry extends {
     const { evseId: _evseId, ...payload } = req.body ?? {};
     if (!isValidCall('ClearChargingProfile', payload, res)) return;
     res.json({ ok: true, result: entry.client.applyClearChargingProfile(payload) });
+  });
+
+  app.post('/ocpp/cs/send-local-list', (req, res) => {
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+    const { evseId: _evseId, ...payload } = req.body ?? {};
+    if (!isValidCall('SendLocalList', payload, res)) return;
+    res.json({ ok: true, result: entry.client.applySendLocalList(payload) });
+  });
+
+  app.post('/ocpp/cs/get-local-list-version', (req, res) => {
+    const entry = requireClientEntry(req, res);
+    if (!entry) return;
+    res.json({ ok: true, result: entry.client.applyGetLocalListVersion() });
   });
 
   app.post('/ocpp/cs/get-composite-schedule', (req, res) => {

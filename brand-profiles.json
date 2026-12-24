@@ -20,7 +20,9 @@
         "DataTransfer",
         "SetChargingProfile",
         "ClearChargingProfile",
-        "GetCompositeSchedule"
+        "GetCompositeSchedule",
+        "SendLocalList",
+        "GetLocalListVersion"
       ],
       "config": {
         "mode": "lenient",
@@ -35,7 +37,8 @@
         "Diagnostics",
         "RemoteTrigger",
         "Reservation",
-        "SmartCharging"
+        "SmartCharging",
+        "LocalAuthListManagement"
       ],
       "discovery": {
         "mdns": {
@@ -64,7 +67,9 @@
         "DataTransfer",
         "SetChargingProfile",
         "ClearChargingProfile",
-        "GetCompositeSchedule"
+        "GetCompositeSchedule",
+        "SendLocalList",
+        "GetLocalListVersion"
       ],
       "config": {
         "mode": "strict",
@@ -78,7 +83,10 @@
           "ChargeProfileMaxStackLevel",
           "ChargingScheduleAllowedChargingRateUnit",
           "ChargingScheduleMaxPeriods",
-          "MaxChargingProfilesInstalled"
+          "MaxChargingProfilesInstalled",
+          "LocalAuthListEnabled",
+          "LocalAuthListMaxLength",
+          "SendLocalListMaxLength"
         ]
       },
       "firmware": {
@@ -90,7 +98,8 @@
         "Reservation",
         "Diagnostics",
         "RemoteTrigger",
-        "SmartCharging"
+        "SmartCharging",
+        "LocalAuthListManagement"
       ],
       "discovery": {
         "mdns": {

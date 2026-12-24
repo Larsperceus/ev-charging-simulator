@@ -15,6 +15,7 @@ import { trafficBus, type TrafficEvent } from './trafficBus.js';
 import { MessageLog, waitUntil, type WaitOptions } from './messageLog.js';
 import { ChargerSimulator, NORMAL_TEMPERATURE } from './simulation.js';
 import { Ev, type EvOptions } from './ev.js';
+import { LocalList, type SendLocalList } from './localList.js';
 import {
   ChargingProfiles, isValidProfile,
   type ChargingLimit, type ChargingProfile, type ChargingProfileFilter, type ChargingRateUnit,
@@ -98,7 +99,7 @@ interface Connector {
 }
 
 /** Feature profiles with actual handlers; a brand profile cannot advertise more than this. */
-const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'RemoteTrigger', 'Reservation', 'SmartCharging'];
+const IMPLEMENTED_FEATURE_PROFILES = ['Core', 'FirmwareManagement', 'LocalAuthListManagement', 'RemoteTrigger', 'Reservation', 'SmartCharging'];
 
 interface PowerModel {
   amps: number;  // per phase, default 16
@@ -216,7 +217,7 @@ const NUMERIC_KEYS = [
 ];
 const BOOLEAN_KEYS = [
   'StopTransactionOnEVSideDisconnect', 'StopTransactionOnInvalidId', 'UnlockConnectorOnEVSideDisconnect',
-  'AuthorizeRemoteTxRequests', 'LocalAuthorizeOffline', 'LocalPreAuthorize', 'AllowOfflineTxForUnknownId',
+  'AuthorizeRemoteTxRequests', 'LocalAuthorizeOffline', 'LocalPreAuthorize', 'LocalAuthListEnabled', 'AllowOfflineTxForUnknownId',
 ];
 
 type RemoteStartPayload = { connectorId?: number; idTag: string; chargingProfile?: ChargingProfile };
@@ -277,6 +278,7 @@ export class OcppClient {
   private nextLocalTransactionId = -1;
   /** Accepted idTags with their expiry time, for starting without a connection. */
   private readonly authorizationCache = new Map<string, number>();
+  private readonly localList = new LocalList();
   private readonly callOverrides = new Map<string, CallOverride>();
   private readonly pauses = new Set<(elapsed: boolean) => void>();
   private cancelOffline: (() => void) | null = null;
@@ -1171,17 +1173,32 @@ export class OcppClient {
 
   private rememberIdTag(idTag: string, info: OcppPayload | undefined): void {
     if (info?.status === undefined) return;
+    const listed = this.isLocalListEnabled() ? this.localList.allows(idTag, this.now()) : undefined;
+    if (listed !== undefined) {
+      // Only the CSMS may change the list, so it has to know that its list is out of date
+      if (info.status !== 'ConcurrentTx' && listed !== (info.status === 'Accepted')) {
+        void this.safeCall('StatusNotification', this.statusPayload(0, this.getStationStatus(), ChargePointErrorCode.LocalListConflict));
+      }
+      return;
+    }
     const expiry = typeof info.expiryDate === 'string' ? Date.parse(info.expiryDate) : NaN;
-    if (info.status === 'Accepted') this.authorizationCache.set(idTag, Number.isNaN(expiry) ? Infinity : expiry);
-    else this.authorizationCache.delete(idTag);
+    if (info.status === 'Accepted') this.authorizationCache.set(idTag.toLowerCase(), Number.isNaN(expiry) ? Infinity : expiry);
+    else this.authorizationCache.delete(idTag.toLowerCase());
   }
 
+  private isLocalListEnabled(): boolean {
+    return this.getConfigurationValue('LocalAuthListEnabled') !== 'false';
+  }
+
+  /** The list of the CSMS comes before what the charger remembers. */
   private isKnownIdTag(idTag: string): boolean {
-    return (this.authorizationCache.get(idTag) ?? 0) > this.now().getTime();
+    const listed = this.isLocalListEnabled() ? this.localList.allows(idTag, this.now()) : undefined;
+    return listed ?? (this.authorizationCache.get(idTag.toLowerCase()) ?? 0) > this.now().getTime();
   }
 
   private canStartOffline(idTag: string): boolean {
     if (!this.powered || this.isShuttingDown || this.isBootRefused()) return false;
+    if (this.isLocalListEnabled() && this.localList.allows(idTag, this.now()) === false) return false;
     return (this.isKnownIdTag(idTag) && this.getConfigurationValue('LocalAuthorizeOffline') !== 'false')
       || this.getConfigurationValue('AllowOfflineTxForUnknownId') === 'true';
   }
@@ -1845,6 +1862,14 @@ export class OcppClient {
       case 'GetCompositeSchedule':
         this.sendCallResult(uniqueId, this.applyGetCompositeSchedule(
           payload as { connectorId: number; duration: number; chargingRateUnit?: ChargingRateUnit }), 'GetCompositeSchedule.CALLRESULT');
+        break;
+
+      case 'SendLocalList':
+        this.sendCallResult(uniqueId, this.applySendLocalList(payload as SendLocalList), 'SendLocalList.CALLRESULT');
+        break;
+
+      case 'GetLocalListVersion':
+        this.sendCallResult(uniqueId, this.applyGetLocalListVersion(), 'GetLocalListVersion.CALLRESULT');
         break;
 
       default:
@@ -2792,6 +2817,18 @@ export class OcppClient {
   public applyClearCache() {
     this.authorizationCache.clear();
     return { status: 'Accepted' as const };
+  }
+
+  public applySendLocalList(payload: SendLocalList) {
+    return { status: this.isLocalListEnabled() ? this.localList.update(payload) : 'NotSupported' as const };
+  }
+
+  public applyGetLocalListVersion() {
+    return { listVersion: this.isLocalListEnabled() ? this.localList.version : -1 };
+  }
+
+  public getLocalList() {
+    return { version: this.localList.version, entries: this.localList.list() };
   }
 
   public async applyTriggerMessage(payload: { requestedMessage: string; connectorId?: number }) {

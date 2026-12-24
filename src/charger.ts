@@ -7,6 +7,7 @@ import {
 import type { MessageFilter, WaitOptions } from './messageLog.js';
 import type { EvOptions } from './ev.js';
 import type { ChargerSimulator } from './simulation.js';
+import type { IdTagInfo } from './localList.js';
 import type { ProtocolViolation } from './ocppCompliance.js';
 import type { InstalledChargingProfile } from './smartCharging.js';
 import type { TrafficEvent } from './trafficBus.js';
@@ -220,6 +221,11 @@ export class Charger {
   /** Transaction messages that still have to be sent, e.g. because the charger is offline. */
   public getQueuedMessages() {
     return this.client.getQueuedMessages();
+  }
+
+  /** The cards the CSMS sent with SendLocalList. */
+  public getLocalList(): { version: number; entries: Array<{ idTag: string; idTagInfo: IdTagInfo }> } {
+    return this.client.getLocalList();
   }
 
   /** The charging profiles set by the CSMS that are still installed; connectorId 0 is the station. */

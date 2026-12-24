@@ -1,3 +1,5 @@
+import { LOCAL_LIST_MAX, SEND_LOCAL_LIST_MAX } from './localList.js';
+
 export const defaultConfiguration = [
   // ── Core Profile ──────────────────────────────────────────────────
   { key: 'HeartbeatInterval', readonly: false, value: '30' },
@@ -18,9 +20,12 @@ export const defaultConfiguration = [
   { key: 'AuthorizeRemoteTxRequests', readonly: false, value: 'true' },
   { key: 'LocalAuthorizeOffline', readonly: false, value: 'true' },
   { key: 'LocalPreAuthorize', readonly: false, value: 'false' },
+  { key: 'LocalAuthListEnabled', readonly: false, value: 'true' },
+  { key: 'LocalAuthListMaxLength', readonly: true, value: String(LOCAL_LIST_MAX) },
+  { key: 'SendLocalListMaxLength', readonly: true, value: String(SEND_LOCAL_LIST_MAX) },
 
   // ── Supported feature profiles ────────────────────────────────────
-  { key: 'SupportedFeatureProfiles', readonly: true, value: 'Core,FirmwareManagement,RemoteTrigger,Reservation,SmartCharging' },
+  { key: 'SupportedFeatureProfiles', readonly: true, value: 'Core,FirmwareManagement,LocalAuthListManagement,RemoteTrigger,Reservation,SmartCharging' },
 
   // ── Smart Charging Profile ────────────────────────────────────────
   { key: 'ChargeProfileMaxStackLevel', readonly: true, value: '10' },

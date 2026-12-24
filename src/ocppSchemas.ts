@@ -225,6 +225,30 @@ const cancelReservationSchema: JSONSchemaType<CancelReservation> = {
   additionalProperties: true
 };
 
+const sendLocalListSchema = {
+  type: 'object',
+  properties: {
+    listVersion: { type: 'integer' },
+    updateType: { type: 'string', enum: ['Differential', 'Full'] },
+    localAuthorizationList: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          idTag: { type: 'string', minLength: 1 },
+          idTagInfo: {
+            type: 'object',
+            properties: { status: { type: 'string', enum: ['Accepted', 'Blocked', 'Expired', 'Invalid', 'ConcurrentTx'] }, expiryDate: { type: 'string' } },
+            required: ['status']
+          }
+        },
+        required: ['idTag']
+      }
+    }
+  },
+  required: ['listVersion', 'updateType']
+} as const;
+
 const validators = {
   ChangeAvailability: ajv.compile(changeAvailabilitySchema),
   ChangeConfiguration: ajv.compile(changeConfigurationSchema),
@@ -241,7 +265,8 @@ const validators = {
   CancelReservation: ajv.compile(cancelReservationSchema),
   SetChargingProfile: ajv.compile(setChargingProfileSchema),
   ClearChargingProfile: ajv.compile(clearChargingProfileSchema),
-  GetCompositeSchedule: ajv.compile(getCompositeScheduleSchema)
+  GetCompositeSchedule: ajv.compile(getCompositeScheduleSchema),
+  SendLocalList: ajv.compile(sendLocalListSchema)
 } as const;
 
 type ValidationResult = { valid: true } | { valid: false; message: string };

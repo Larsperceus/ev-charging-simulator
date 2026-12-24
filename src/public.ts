@@ -25,6 +25,7 @@ export { chargerMatchers } from './matchers.js';
 export type { ChargerMatchers, ConnectorMatcherOptions, MatcherOptions } from './matchers.js';
 export { formatViolation } from './ocppCompliance.js';
 export type { ProtocolViolation } from './ocppCompliance.js';
+export type { IdTagInfo } from './localList.js';
 export { SimulationError } from './simulation.js';
 export type { FaultCode, FaultOptions, OverheatingOptions } from './simulation.js';
 export type { MessageFilter, WaitOptions } from './messageLog.js';

@@ -941,6 +941,30 @@ export const openApiSpec = {
         },
       },
     },
+    '/ocpp/cs/send-local-list': {
+      post: {
+        tags: ['OCPP CS'],
+        summary: 'CS SendLocalList command',
+        operationId: 'csSendLocalList',
+        requestBody: { $ref: '#/components/requestBodies/SendLocalListBody' },
+        responses: {
+          '200': { description: 'Accepted, Failed, NotSupported or VersionMismatch' },
+          '400': { $ref: '#/components/responses/BadRequest' },
+          '404': { $ref: '#/components/responses/NotFound' },
+        },
+      },
+    },
+    '/ocpp/cs/get-local-list-version': {
+      post: {
+        tags: ['OCPP CS'],
+        summary: 'CS GetLocalListVersion command',
+        operationId: 'csGetLocalListVersion',
+        responses: {
+          '200': { description: 'The version: 0 for an empty list, -1 when the list is disabled' },
+          '404': { $ref: '#/components/responses/NotFound' },
+        },
+      },
+    },
     '/ws/traffic': {
       'x-websocket': true,
       get: {
@@ -1476,6 +1500,42 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
                 connectorId: { type: 'integer', minimum: 0, description: '0 is the station' },
                 chargingProfilePurpose: { type: 'string', enum: ['ChargePointMaxProfile', 'TxDefaultProfile', 'TxProfile'] },
                 stackLevel: { type: 'integer', minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+      SendLocalListBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              required: ['listVersion', 'updateType'],
+              properties: {
+                evseId: { type: 'string' },
+                listVersion: { type: 'integer', minimum: 1 },
+                updateType: { type: 'string', enum: ['Full', 'Differential'] },
+                localAuthorizationList: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    required: ['idTag'],
+                    properties: {
+                      idTag: { type: 'string' },
+                      idTagInfo: {
+                        type: 'object',
+                        description: 'Leave it out in a Differential update to remove the card',
+                        required: ['status'],
+                        properties: {
+                          status: { type: 'string', enum: ['Accepted', 'Blocked', 'Expired', 'Invalid', 'ConcurrentTx'] },
+                          expiryDate: { type: 'string', format: 'date-time' },
+                          parentIdTag: { type: 'string' },
+                        },
+                      },
+                    },
+                  },
+                },
               },
             },
           },

@@ -189,6 +189,13 @@ describe('GetCompositeSchedule', () => {
     });
   });
 
+  it('has one period per second, also right after a profile was set', async () => {
+    const t = await setup({ power: three });
+    t.charger.setClock(new Date(NOON.getTime() + 400)); // the schedule starts at the whole second before
+    await set(t, 0, profile([[0, 10], [600, 0]], max));
+    expect(await composite(t, 1, 900)).toEqual([[0, 10, 3], [600, 0, 3]]);
+  });
+
   it('shortens an answer that would be endless', async () => {
     const t = await setup();
     await set(t, 1, profile([[0, 6], [3600, 10]], {

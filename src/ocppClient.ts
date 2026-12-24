@@ -860,7 +860,9 @@ export class OcppClient {
           end = at;
           break;
         }
-        periods.push({ startPeriod: Math.round((at - start) / 1000), limit, numberPhases });
+        const startPeriod = Math.round((at - start) / 1000);
+        if (last?.startPeriod === startPeriod) periods.pop(); // changed within the same second
+        periods.push({ startPeriod, limit, numberPhases });
       }
       at = Math.min(station.changesAt, connector.changesAt);
     }

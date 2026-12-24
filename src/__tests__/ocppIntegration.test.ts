@@ -109,6 +109,9 @@ describe('OCPP integration', () => {
     const changeAvail = await waitFor(() => received.find(msg => msg[0] === 3 && msg[1] === 'ca-1'), 10000, 50, 'ChangeAvailability', snapshot);
     expect(changeAvail[2].status).toBe('Accepted');
 
+    wsClient.send(JSON.stringify([2, 'ca-2', 'ChangeAvailability', { connectorId: 1, type: 'Operative' }]));
+    await waitFor(() => received.find(msg => msg[0] === 3 && msg[1] === 'ca-2'), 10000, 50, 'ChangeAvailability', snapshot);
+
     wsClient.send(JSON.stringify([2, 'uc-1', 'UnlockConnector', { connectorId: 1 }]));
     const unlockResult = await waitFor(() => received.find(msg => msg[0] === 3 && msg[1] === 'uc-1'), 10000, 50, 'UnlockConnector', snapshot);
     expect(unlockResult[2].status).toBe('Unlocked');
@@ -167,6 +170,10 @@ describe('OCPP integration', () => {
 
         if (type === 2 && action === 'StartTransaction') {
           ws.send(JSON.stringify([3, uniqueId, { transactionId: 555 } ]));
+        }
+
+        if (type === 2 && action === 'MeterValues') {
+          ws.send(JSON.stringify([3, uniqueId, {} ]));
         }
 
         if (type === 2 && action === 'StopTransaction') {
@@ -431,7 +438,7 @@ describe('OCPP integration', () => {
     server.close();
   });
 
-  it('retries diagnostics upload and reports failure then success', async () => {
+  it('retries a failed diagnostics upload', async () => {
     const server = new WebSocketServer({ port: 0 });
     const address = server.address();
     if (typeof address !== 'object' || address === null) throw new Error('server address missing');
@@ -478,6 +485,7 @@ describe('OCPP integration', () => {
       1
     ) as any;
 
+    client.failNext('logUpload', 1);
     client.connect();
     await waitFor(() => responses.find(msg => msg[2] === 'BootNotification'));
 
@@ -491,9 +499,8 @@ describe('OCPP integration', () => {
     const result = await waitFor(() => responses.find(msg => msg[0] === 3 && msg[1] === 'diag-1'));
     expect(result[2].fileName).toContain('diagnostics-EVSE-DIAG-INT-');
 
-    await waitFor(() => (diagnosticsStatuses.length >= 2 ? diagnosticsStatuses : undefined), 7000);
-    expect(diagnosticsStatuses).toContain('UploadFailed');
-    expect(diagnosticsStatuses).toContain('Uploaded');
+    await waitFor(() => (diagnosticsStatuses.length >= 3 ? diagnosticsStatuses : undefined), 7000);
+    expect(diagnosticsStatuses).toEqual(['Uploading', 'Uploading', 'Uploaded']);
 
     client.disconnectWs();
     server.close();

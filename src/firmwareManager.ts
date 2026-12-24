@@ -29,6 +29,10 @@ export type FirmwareManagerOptions = {
   onStatus: (status: Exclude<FirmwareStatus, 'Idle'>) => Promise<void> | void;
   onInstalled: (version: string) => void;
   onVersionResolve: (location: string) => string;
+  /** Runs before installing, e.g. to let transactions end. Answers false to give up. */
+  beforeInstall?: () => Promise<boolean>;
+  /** Restarts the charger with the new version, before it reports Installed. */
+  reboot?: () => Promise<void>;
   /** Asked once per attempt whether this step has to fail. */
   shouldFail?: (stage: 'download' | 'install') => boolean;
 };
@@ -92,6 +96,10 @@ export class FirmwareManager {
           }
 
           await this.options.onStatus('Downloaded');
+          if (this.options.beforeInstall && !await this.options.beforeInstall()) {
+            this.busy = false;
+            return;
+          }
 
           this.scheduleTransition(0, 'Installing', async () => {
             await this.options.onStatus('Installing');
@@ -109,9 +117,9 @@ export class FirmwareManager {
                 return;
               }
 
+              this.options.onInstalled(job.version ?? this.options.onVersionResolve(job.location));
+              await this.options.reboot?.();
               await this.options.onStatus('Installed');
-              const version = job.version ?? this.options.onVersionResolve(job.location);
-              this.options.onInstalled(version);
               this.busy = false;
             });
           });
@@ -129,7 +137,7 @@ export class FirmwareManager {
     const timer = setTimeout(async () => {
       this.state = next;
       await fn();
-    }, delayMs);
+    }, Math.min(delayMs, 2 ** 31 - 1)); // a longer timer would go off at once
     this.timers.push(timer);
   }
 

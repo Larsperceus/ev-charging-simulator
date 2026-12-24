@@ -127,68 +127,6 @@ describe('OcppClient state transitions', () => {
     expect(state.errorCode).toBe('NoError');
   });
 
-  it('reboots after firmware install when profile requires it', async () => {
-    const profile: BrandProfile = {
-      name: 'alfen',
-      allowedActions: [],
-      config: { mode: 'strict', allowedKeys: [] },
-      firmware: { rebootAfterInstall: true },
-      supportedProfiles: ['Core']
-    };
-
-    const client = new OcppClient(
-      'EVSE-FW',
-      {
-        chargeBoxSerialNumber: 'EVSE-FW',
-        chargePointModel: 'MODEL',
-        chargePointSerialNumber: 'EVSE-FW',
-        chargePointVendor: 'VENDOR',
-        firmwareVersion: '1.0.0'
-      },
-      'ws://localhost:0/ocpp1.6',
-      1,
-      profile
-    ) as any;
-
-    let rebooted = false;
-    client.performReboot = async () => { rebooted = true; };
-    client.sendCall = async () => ({ status: 'Accepted' });
-
-    await client.firmwareStatusNotification('Installed');
-    expect(rebooted).toBe(true);
-  });
-
-  it('does not reboot after firmware install when profile forbids it', async () => {
-    const profile: BrandProfile = {
-      name: 'peblar',
-      allowedActions: [],
-      config: { mode: 'strict', allowedKeys: [] },
-      firmware: { rebootAfterInstall: false },
-      supportedProfiles: ['Core']
-    };
-
-    const client = new OcppClient(
-      'EVSE-FW2',
-      {
-        chargeBoxSerialNumber: 'EVSE-FW2',
-        chargePointModel: 'MODEL',
-        chargePointSerialNumber: 'EVSE-FW2',
-        chargePointVendor: 'VENDOR',
-        firmwareVersion: '1.0.0'
-      },
-      'ws://localhost:0/ocpp1.6',
-      1,
-      profile
-    ) as any;
-
-    let rebooted = false;
-    client.performReboot = async () => { rebooted = true; };
-    client.sendCall = async () => ({ status: 'Accepted' });
-
-    await client.firmwareStatusNotification('Installed');
-    expect(rebooted).toBe(false);
-  });
-
   it('rejects pending requests when disconnecting', async () => {
     const client = createClient() as any;
     const timeout = setTimeout(() => undefined, 10_000);
@@ -405,7 +343,7 @@ describe('OcppClient state transitions', () => {
     const client = createClient() as any;
 
     const fail = client.applyUnlockConnector({ connectorId: 99 });
-    expect(fail.status).toBe('UnlockFailed');
+    expect(fail.status).toBe('NotSupported');
 
     await client.localStart(1, 'IDTAG');
     const success = client.applyUnlockConnector({ connectorId: 1 });
@@ -506,6 +444,8 @@ describe('OcppClient state transitions', () => {
     const invalidUrl = client.applyGetDiagnostics({ location: 'not-a-url' });
     expect(invalidUrl.status).toBe('Rejected');
 
+    await vi.advanceTimersByTimeAsync(300);
+    client.failNext('logUpload', 2);
     const retried = client.applyGetDiagnostics({
       location: 'https://example.com/upload',
       retries: 1,
@@ -513,7 +453,7 @@ describe('OcppClient state transitions', () => {
     });
     expect(retried.status).toBe('Accepted');
 
-    await vi.advanceTimersByTimeAsync(1300);
+    await vi.advanceTimersByTimeAsync(1600);
     const statuses = diagnosticsSpy.mock.calls.map(call => call[0]);
     expect(statuses).toContain('Uploaded');
     expect(statuses).toContain('UploadFailed');

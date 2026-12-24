@@ -39,6 +39,10 @@ export class LocalList {
     return 'Accepted';
   }
 
+  public parentOf(idTag: string): string | undefined {
+    return this.entries.get(idTag.toLowerCase())?.idTagInfo.parentIdTag;
+  }
+
   /** Whether the card may charge at that moment, or undefined when it is not on the list. */
   public allows(idTag: string, at: Date): boolean | undefined {
     const info = this.entries.get(idTag.toLowerCase())?.idTagInfo;

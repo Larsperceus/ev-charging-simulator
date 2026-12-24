@@ -202,14 +202,15 @@ const triggerMessageSchema: JSONSchemaType<TriggerMessage> = {
   additionalProperties: true
 };
 
-type ReserveNow = { connectorId: number; expiryDate: string; idTag: string; reservationId: number };
+type ReserveNow = { connectorId: number; expiryDate: string; idTag: string; reservationId: number; parentIdTag?: string };
 const reserveNowSchema: JSONSchemaType<ReserveNow> = {
   type: 'object',
   properties: {
-    connectorId: { type: 'integer', minimum: 1 },
+    connectorId: { type: 'integer', minimum: 0 },
     expiryDate: { type: 'string', minLength: 1 },
     idTag: { type: 'string', minLength: 1 },
-    reservationId: { type: 'integer' }
+    reservationId: { type: 'integer' },
+    parentIdTag: { type: 'string', nullable: true }
   },
   required: ['connectorId', 'expiryDate', 'idTag', 'reservationId'],
   additionalProperties: true

@@ -14,7 +14,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `charger.simulate.failNext()`: lets a firmware download, signature check, installation or log upload fail.
 - `charger.simulate.reboot()`: the charger restarts by itself and stops its transactions with reason `Reboot`.
 
+- `StopTransaction` contains the samples of the transaction (`transactionData`) when the CSMS sets `StopTxnSampledData` or `StopTxnAlignedData`. Both are empty by default.
+- `stopConnector(connectorId, idTag)`: stopping with another card, which only works when both cards have the same `parentIdTag`.
+- Reservations for a group of cards (`parentIdTag`).
+- Configuration keys `ConnectorPhaseRotation`, `AuthorizationCacheEnabled`, `ReserveConnectorZeroSupported`, and the maximum length of the lists of measurands.
+
+### Changed
+These follow OCPP 1.6 more closely, and may change the outcome of an existing test:
+- `UpdateFirmware` accepts `http`, `ftp` and `ftps`, and an older version. Only the Alfen NG9xx profile still refuses to go back. A charger that restarts after an update now does so before it reports `Installed`, and an update waits for running transactions before it installs.
+- `GetDiagnostics` reports `Uploading` first, and `UploadFailed` only after the last retry and only when `simulate.failNext('logUpload')` asked for it. Before, a request with `retries` always reported a failure first.
+- `UnlockConnector` stops the transaction with reason `UnlockCommand`, and answers `NotSupported` for an unknown connector.
+- A soft reset stops transactions with reason `SoftReset`, and a hard reset with `HardReset`.
+- A charger whose `BootNotification` was rejected does not answer the CSMS any more, and one that is waiting for acceptance sends nothing by itself.
+- `MeterValues` that the CSMS cannot process are sent again, as `StartTransaction` and `StopTransaction` were (`TransactionMessageAttempts`). Later transaction messages wait for them.
+- A card that the CSMS refused is remembered, and does not start offline even when `AllowOfflineTxForUnknownId` is `true`.
+- An unknown action is answered with `NotImplemented` instead of `NotSupported`.
+
 ### Fixed
+- `ReserveNow` with an existing `reservationId` replaces that reservation, and connector 0 is answered with `Rejected` instead of an error. Reservations follow the clock of the charger, and end when the connector becomes faulted or unavailable.
+- `UnlockConnector` no longer makes an unavailable connector available, and a connector stays unavailable through a fault.
+- `transactionId` 0 and `reservationId` 0 are accepted.
+- Configuration keys are recognized regardless of upper and lower case, and `HeartbeatInterval` shows the interval that the CSMS gave at boot.
+- `MeterValueSampleInterval` 0 switches the samples off, and a new interval also applies to running transactions.
+- `StatusNotification` says `EV side disconnected` when the car is unplugged during a transaction.
 - `getProtocolViolations()` also checks the messages of the security extension.
 - The charger recognizes a card it remembers regardless of upper and lower case.
 - After a `Reset` the charger no longer tries to connect before its restart is over.

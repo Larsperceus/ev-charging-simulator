@@ -4,9 +4,16 @@ export const defaultConfiguration = [
   // ── Core Profile ──────────────────────────────────────────────────
   { key: 'HeartbeatInterval', readonly: false, value: '30' },
   { key: 'MeterValuesSampledData', readonly: false, value: 'Energy.Active.Import.Register' },
+  { key: 'MeterValuesSampledDataMaxLength', readonly: true, value: '8' },
+  { key: 'StopTxnSampledData', readonly: false, value: '' },
+  { key: 'StopTxnSampledDataMaxLength', readonly: true, value: '8' },
   { key: 'MeterValueSampleInterval', readonly: false, value: '5' },
   { key: 'NumberOfConnectors', readonly: true, value: '1' },
   { key: 'ClockAlignedDataInterval', readonly: false, value: '0' },
+  { key: 'StopTxnAlignedData', readonly: false, value: '' },
+  { key: 'StopTxnAlignedDataMaxLength', readonly: true, value: '8' },
+  { key: 'MeterValuesAlignedDataMaxLength', readonly: true, value: '8' },
+  { key: 'ConnectorPhaseRotation', readonly: false, value: '' }, // follows from the connectors and their phases
   { key: 'ConnectionTimeOut', readonly: false, value: '60' },
   { key: 'GetConfigurationMaxKeys', readonly: true, value: '100' },
   { key: 'ResetRetries', readonly: false, value: '3' },
@@ -17,6 +24,7 @@ export const defaultConfiguration = [
   { key: 'TransactionMessageRetryInterval', readonly: false, value: '30' },
 
   // ── Local Authorization ───────────────────────────────────────────
+  { key: 'AuthorizationCacheEnabled', readonly: false, value: 'true' },
   { key: 'AuthorizeRemoteTxRequests', readonly: false, value: 'true' },
   { key: 'LocalAuthorizeOffline', readonly: false, value: 'true' },
   { key: 'LocalPreAuthorize', readonly: false, value: 'false' },
@@ -26,6 +34,9 @@ export const defaultConfiguration = [
 
   // ── Supported feature profiles ────────────────────────────────────
   { key: 'SupportedFeatureProfiles', readonly: true, value: 'Core,FirmwareManagement,LocalAuthListManagement,RemoteTrigger,Reservation,SmartCharging' },
+
+  // ── Reservation Profile ───────────────────────────────────────────
+  { key: 'ReserveConnectorZeroSupported', readonly: true, value: 'false' },
 
   // ── Smart Charging Profile ────────────────────────────────────────
   { key: 'ChargeProfileMaxStackLevel', readonly: true, value: '10' },

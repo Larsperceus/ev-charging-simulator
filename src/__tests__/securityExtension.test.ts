@@ -403,6 +403,6 @@ describe('without the extension', () => {
     await t.request('UpdateFirmware', { location: 'https://x.test/fw-2.0.0.bin', retrieveDate: new Date().toISOString() });
     await t.request('GetDiagnostics', { location: 'https://x.test/' });
     await eventually(() => expect(t.of('FirmwareStatusNotification').map(s => s.status)).toEqual(['Downloading', 'DownloadFailed']));
-    await eventually(() => expect(t.of('DiagnosticsStatusNotification')).toEqual([{ status: 'UploadFailed' }]));
+    await eventually(() => expect(t.of('DiagnosticsStatusNotification')).toEqual([{ status: 'Uploading' }, { status: 'UploadFailed' }]));
   });
 });

@@ -89,7 +89,7 @@ describe('connect lifecycle', () => {
     await expect(createCharger(csms.url).connect()).rejects.toThrow(/WebSocket closed/);
   });
 
-  it('rejects and refuses transactions when the boot is rejected', async () => {
+  it('stays silent when the boot is rejected', async () => {
     const csms = await startCsms({ BootNotification: () => ({ status: 'Rejected', interval: 60 }) });
     const charger = createCharger(csms.url);
 
@@ -98,7 +98,8 @@ describe('connect lifecycle', () => {
     expect(charger.isConnected()).toBe(false);
     expect(await charger.localStart()).toEqual({ ok: false, reason: 'not_connected' });
     csms.call('rs', 'RemoteStartTransaction', { connectorId: 1, idTag: 'TAG' });
-    await vi.waitFor(() => expect(csms.replyTo('rs')?.[2]).toEqual({ status: 'Rejected' }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(csms.replyTo('rs')).toBeUndefined();
     expect(csms.count('StartTransaction')).toBe(0);
   });
 

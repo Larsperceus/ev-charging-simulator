@@ -172,8 +172,9 @@ export class Charger {
     return this.client.localStart(connectorId, idTag);
   }
 
-  public async stopConnector(connectorId = 1): Promise<LocalStopResult> {
-    return this.client.stopConnector(connectorId);
+  /** With another idTag than the one that started, it only stops when both have the same parentIdTag. */
+  public async stopConnector(connectorId = 1, idTag?: string): Promise<LocalStopResult> {
+    return this.client.stopConnector(connectorId, idTag);
   }
 
   /** A whole charging session: plug in, start, charge, stop and unplug. Throws if it cannot start. */

@@ -30,7 +30,7 @@ export function registerOcppCsRoutes<TEntry extends {
     applyUnlockConnector(payload: { connectorId: number }): { status: string };
     applyUpdateFirmware(payload: { location: string; retrieveDate: string; retries?: number; retryInterval?: number; checksum?: string; version?: string }): { status: string; error?: string; message?: string };
     applyGetDiagnostics(payload: { location: string; retries?: number; retryInterval?: number; startTime?: string; stopTime?: string }): { status: string; fileName?: string; error?: string; message?: string };
-    applyReserveNow(payload: { connectorId: number; expiryDate: string; idTag: string; reservationId: number }): { status: string; error?: string; message?: string };
+    applyReserveNow(payload: { connectorId: number; expiryDate: string; idTag: string; reservationId: number; parentIdTag?: string }): { status: string; error?: string; message?: string };
     applyCancelReservation(payload: { reservationId: number }): { status: string; error?: string; message?: string };
     applySetChargingProfile(payload: { connectorId: number; csChargingProfiles: ChargingProfile }): { status: string };
     applyClearChargingProfile(payload: ChargingProfileFilter): { status: string };
@@ -243,9 +243,9 @@ export function registerOcppCsRoutes<TEntry extends {
   app.post('/ocpp/cs/reserve-now', (req, res) => {
     const entry = requireClientEntry(req, res);
     if (!entry) return;
-    const { connectorId, expiryDate, idTag, reservationId } = req.body ?? {};
+    const { connectorId, expiryDate, idTag, reservationId, parentIdTag } = req.body ?? {};
 
-    const parsedConnectorId = parseOptionalInteger(connectorId, 'connectorId', res, { min: 1 });
+    const parsedConnectorId = parseOptionalInteger(connectorId, 'connectorId', res, { min: 0 });
     if (parsedConnectorId === null) return;
     if (parsedConnectorId == null) {
       sendError(res, 400, 'bad_request', 'connectorId is required');
@@ -270,6 +270,7 @@ export function registerOcppCsRoutes<TEntry extends {
       expiryDate: parsedExpiryDate,
       idTag: parsedIdTag,
       reservationId: parsedReservationId,
+      ...(typeof parentIdTag === 'string' ? { parentIdTag } : {}),
     });
     if (result.error) {
       sendError(res, 400, String(result.error), result.message ? String(result.message) : undefined);

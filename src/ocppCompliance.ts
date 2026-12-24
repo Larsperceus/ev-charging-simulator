@@ -174,6 +174,7 @@ function describe({ instancePath, keyword, params, message }: ErrorObject): stri
   }
 }
 
+export const isKnownRequest = (action: string) => Object.hasOwn(requests, action);
 export const checkRequest = (action: string, payload: unknown) => check(requests[action], payload);
 export const checkAnswer = (action: string, payload: unknown) => check(answers[action], payload);
 export const checkErrorCode = (code: unknown) =>

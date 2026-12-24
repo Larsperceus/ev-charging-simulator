@@ -1463,9 +1463,10 @@ Filter by EVSE with the \`evseId\` query parameter: \`ws://host/ws/traffic?evseI
               required: ['connectorId', 'expiryDate', 'idTag', 'reservationId'],
               properties: {
                 evseId: { type: 'string' },
-                connectorId: { type: 'integer', minimum: 1 },
+                connectorId: { type: 'integer', minimum: 0 },
                 expiryDate: { type: 'string', format: 'date-time' },
                 idTag: { type: 'string' },
+                parentIdTag: { type: 'string' },
                 reservationId: { type: 'integer', minimum: 1 },
               },
             },

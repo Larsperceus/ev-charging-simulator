@@ -153,16 +153,17 @@ if (!result.ok) {
 }
 ```
 
-#### `stopConnector(connectorId?: number): Promise<LocalStopResult>`
+#### `stopConnector(connectorId?: number, idTag?: string): Promise<LocalStopResult>`
 
 Sends `StopTransaction` and transitions the connector back to `Available`.
 
 - `connectorId` defaults to `1`
+- `idTag` is the card used to stop, by default the one that started. Another card is only accepted when the CSMS gave both the same `parentIdTag`
 
 ```typescript
 type LocalStopResult =
   | { ok: true }
-  | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' };
+  | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' | 'authorize_rejected' };
 ```
 
 #### `charge(options?): Promise<{ transactionId, energyWh }>`
@@ -653,6 +654,8 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 | `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature` |
 
 On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
+
+The CSMS can also ask for samples inside `StopTransaction` (`transactionData`), by setting `StopTxnSampledData` or `StopTxnAlignedData` to a list of measurands.
 
 `fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 

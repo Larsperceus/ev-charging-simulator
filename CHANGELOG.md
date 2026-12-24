@@ -17,7 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StopTransaction` contains the samples of the transaction (`transactionData`) when the CSMS sets `StopTxnSampledData` or `StopTxnAlignedData`. Both are empty by default.
 - `stopConnector(connectorId, idTag)`: stopping with another card, which only works when both cards have the same `parentIdTag`.
 - Reservations for a group of cards (`parentIdTag`).
-- Configuration keys `ConnectorPhaseRotation`, `AuthorizationCacheEnabled`, `ReserveConnectorZeroSupported`, and the maximum length of the lists of measurands.
+- Reservations for connector 0: any connector, as long as one stays free for the card.
+- All 22 measurands of OCPP 1.6, with `power.factor` and `power.frequency` for reactive power and `Frequency`.
+- `simulate.evExports(kw)`: the car feeds energy back to the grid (V2G). Also `POST /control/simulate/ev-export`.
+- `simulate.failNext('reset')` and `failNext('unlock')`. A reset is tried again up to `ResetRetries` times and then reported as `ResetFailure`; unlocking answers `UnlockFailed`.
+- `UnlockConnectorOnEVSideDisconnect` has an effect: with `false` the connector stays `Finishing` until `stopConnector()` or `UnlockConnector` frees the cable.
+- `MaxEnergyOnInvalidId` and `MinimumStatusDuration`.
+- Configuration keys `ConnectorPhaseRotation`, `AuthorizationCacheEnabled`, `ReserveConnectorZeroSupported`, `ConnectorSwitch3to1PhaseSupported`, `LightIntensity`, `BlinkRepeat` (the last two can only be read and set), and the maximum length of lists.
 
 ### Changed
 These follow OCPP 1.6 more closely, and may change the outcome of an existing test:
@@ -28,14 +34,17 @@ These follow OCPP 1.6 more closely, and may change the outcome of an existing te
 - A charger whose `BootNotification` was rejected does not answer the CSMS any more, and one that is waiting for acceptance sends nothing by itself.
 - `MeterValues` that the CSMS cannot process are sent again, as `StartTransaction` and `StopTransaction` were (`TransactionMessageAttempts`). Later transaction messages wait for them.
 - A card that the CSMS refused is remembered, and does not start offline even when `AllowOfflineTxForUnknownId` is `true`.
+- The charger takes over the time of the CSMS (`currentTime`) at boot and with every heartbeat, when it differs by a second or more. It stops doing so after `setClock()` or `fastForward()`.
+- The brands `alfen` and `peblar` have all messages and configuration keys that OCPP 1.6 requires. Before, `peblar` refused `ChangeConfiguration`, `ClearCache`, `DataTransfer` and `UnlockConnector`.
 - An unknown action is answered with `NotImplemented` instead of `NotSupported`.
 
 ### Fixed
-- `ReserveNow` with an existing `reservationId` replaces that reservation, and connector 0 is answered with `Rejected` instead of an error. Reservations follow the clock of the charger, and end when the connector becomes faulted or unavailable.
+- `ReserveNow` with an existing `reservationId` replaces that reservation. Reservations follow the clock of the charger, and end when the connector becomes faulted or unavailable.
 - `UnlockConnector` no longer makes an unavailable connector available, and a connector stays unavailable through a fault.
 - `transactionId` 0 and `reservationId` 0 are accepted.
 - Configuration keys are recognized regardless of upper and lower case, and `HeartbeatInterval` shows the interval that the CSMS gave at boot.
 - `MeterValueSampleInterval` 0 switches the samples off, and a new interval also applies to running transactions.
+- Plugging the car in again continues a transaction that stayed open (`StopTransactionOnEVSideDisconnect` is `false`).
 - `StatusNotification` says `EV side disconnected` when the car is unplugged during a transaction.
 - `getProtocolViolations()` also checks the messages of the security extension.
 - The charger recognizes a card it remembers regardless of upper and lower case.

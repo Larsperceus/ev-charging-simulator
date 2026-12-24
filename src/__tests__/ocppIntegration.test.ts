@@ -355,8 +355,8 @@ describe('OCPP integration', () => {
     const wsPeblar = connections.get('EVSE-PEBLAR');
     if (!wsAlfen || !wsPeblar) throw new Error('brand connections missing');
 
-    wsAlfen.send(JSON.stringify([2, 'cc-a', 'ChangeConfiguration', { key: 'HeartbeatInterval', value: '10' }]));
-    wsPeblar.send(JSON.stringify([2, 'cc-p', 'ChangeConfiguration', { key: 'HeartbeatInterval', value: '10' }]));
+    wsAlfen.send(JSON.stringify([2, 'cc-a', 'GetLocalListVersion', {}]));
+    wsPeblar.send(JSON.stringify([2, 'cc-p', 'GetLocalListVersion', {}]));
 
     const alfenResult = await waitFor(() => responses.find(msg => msg[1] === 'cc-a'));
     const peblarResult = await waitFor(() => responses.find(msg => msg[1] === 'cc-p'));

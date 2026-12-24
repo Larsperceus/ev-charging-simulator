@@ -389,6 +389,15 @@ expect(charger.getProtocolViolations()).toEqual([]);
 
 In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions of a vendor's own are not checked.
 
+### What is supported
+
+All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification. Different from a real charger:
+
+- Firmware is not downloaded and diagnostics are not uploaded; only the messages about it are sent.
+- `Unavailable`, the local list and changed settings survive a simulated reboot, but not a restart of the Node.js process.
+- `LightIntensity` and `BlinkRepeat` can be set, but there is no light.
+- The native engine of the load test only starts, meters and stops transactions, and refuses requests of the CSMS.
+
 ### Incidents
 
 ```typescript
@@ -402,10 +411,11 @@ await charger.simulate.emergencyStop();
 await charger.simulate.clearFault();
 await charger.simulate.evPauses();                            // SuspendedEV
 await charger.simulate.evResumes();
+await charger.simulate.evExports(5);                          // feeds back 5 kW (V2G); 0 lets it charge again
 await charger.simulate.evDisconnects();                       // StopTransaction (EVDisconnected)
 await charger.simulate.phaseLoss('L2');                       // three-phase: UnderVoltage, continues on L1 and L3
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
-charger.simulate.failNext('firmwareDownload', 2);             // the next 2 fail; also 'firmwareInstall' and 'logUpload'
+charger.simulate.failNext('firmwareDownload', 2);             // the next 2 fail; also 'firmwareInstall', 'logUpload', 'reset' and 'unlock'
 ```
 
 `powerLoss()`, `networkLoss()` and `reboot()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
@@ -416,7 +426,7 @@ The standalone server offers the same scenarios:
 curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: application/json' -d '{"forMs": 10000}'
 ```
 
-Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
+Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `ev-export`, `phase-loss`.
 
 ### Security
 
@@ -651,13 +661,13 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 | `startWh` | random 1000-1500 | Meter reading at the start |
 | `variation` | `0.1` | Random spread on consumption; `0` is exact |
 | `auto` | `true` | `false` stops the periodic growth and `MeterValues` |
-| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature` |
+| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature`, and the other measurands of OCPP 1.6: `Export`, `Reactive` and `Interval` variants, `Power.Factor`, `Frequency`, `RPM` |
 
-On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
+On a three-phase charger `Current.Import`, `Current.Export` and `Voltage` are sent per phase. Reactive power follows from `power.factor` (default 1, so none) and `Frequency` is `power.frequency` (default 50).
 
 The CSMS can also ask for samples inside `StopTransaction` (`transactionData`), by setting `StopTxnSampledData` or `StopTxnAlignedData` to a list of measurands.
 
-`fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
+`fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. The charger follows the time of the CSMS until you use `setClock()` or `fastForward()`. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 
 ---
 

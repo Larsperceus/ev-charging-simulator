@@ -245,6 +245,9 @@ export function registerControlRoutes<TEntry extends {
     const temperature = parseOptionalFiniteNumber(body.temperature, 'temperature', res);
     if (temperature === null) return;
 
+    const kw = parseOptionalFiniteNumber(body.kw, 'kw', res, { min: 0 });
+    if (kw === null) return;
+
     const { scenario } = req.params;
     const errorCode = body.errorCode;
     if (scenario === 'fault' && (errorCode === 'NoError' || !Object.values(ChargePointErrorCode).includes(errorCode))) {
@@ -272,6 +275,7 @@ export function registerControlRoutes<TEntry extends {
       ['ev-disconnect', () => simulate.evDisconnects(connectorId)],
       ['ev-pause', () => simulate.evPauses(connectorId)],
       ['ev-resume', () => simulate.evResumes(connectorId)],
+      ['ev-export', () => simulate.evExports(kw ?? 0, connectorId)],
     ]);
     const run = scenarios.get(scenario);
     if (!run) {

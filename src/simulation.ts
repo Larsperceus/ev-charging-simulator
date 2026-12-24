@@ -53,7 +53,7 @@ export class ChargerSimulator {
     return this.client.reboot(forMs);
   }
 
-  /** Lets the next firmware download, signature check, installation or log upload fail, once or more often. */
+  /** Lets the next firmware download, signature check, installation, log upload, reset or unlock fail, once or more often. */
   public failNext(step: FailureStep, times = 1): void {
     this.client.failNext(step, times);
   }
@@ -123,6 +123,12 @@ export class ChargerSimulator {
   public async evResumes(connectorId = 1): Promise<void> {
     this.requireTransaction(connectorId);
     await this.client.setConnectorStatus(connectorId, 'Charging' as ConnectorState);
+  }
+
+  /** The car feeds this much power back to the grid (V2G), within the limits of the charger. 0 lets it charge again. */
+  public async evExports(kw: number, connectorId = 1): Promise<void> {
+    this.requireTransaction(connectorId);
+    await this.client.setExport(kw * 1000, connectorId);
   }
 
   /** Returns false when cut short by shutdown(). */

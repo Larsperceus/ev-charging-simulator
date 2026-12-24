@@ -86,7 +86,23 @@
           "MaxChargingProfilesInstalled",
           "LocalAuthListEnabled",
           "LocalAuthListMaxLength",
-          "SendLocalListMaxLength"
+          "SendLocalListMaxLength",
+          "AuthorizeRemoteTxRequests",
+          "ClockAlignedDataInterval",
+          "ConnectionTimeOut",
+          "ConnectorPhaseRotation",
+          "GetConfigurationMaxKeys",
+          "LocalAuthorizeOffline",
+          "LocalPreAuthorize",
+          "MeterValuesAlignedData",
+          "ResetRetries",
+          "StopTransactionOnEVSideDisconnect",
+          "StopTransactionOnInvalidId",
+          "StopTxnAlignedData",
+          "StopTxnSampledData",
+          "TransactionMessageAttempts",
+          "TransactionMessageRetryInterval",
+          "UnlockConnectorOnEVSideDisconnect"
         ]
       },
       "firmware": {
@@ -121,7 +137,11 @@
         "GetDiagnostics",
         "TriggerMessage",
         "ReserveNow",
-        "CancelReservation"
+        "CancelReservation",
+        "ChangeConfiguration",
+        "ClearCache",
+        "DataTransfer",
+        "UnlockConnector"
       ],
       "config": {
         "mode": "strict",
@@ -129,7 +149,25 @@
           "HeartbeatInterval",
           "SupportedProfiles",
           "SupportedFeatureProfiles",
-          "NumberOfConnectors"
+          "NumberOfConnectors",
+          "AuthorizeRemoteTxRequests",
+          "ClockAlignedDataInterval",
+          "ConnectionTimeOut",
+          "ConnectorPhaseRotation",
+          "GetConfigurationMaxKeys",
+          "LocalAuthorizeOffline",
+          "LocalPreAuthorize",
+          "MeterValuesAlignedData",
+          "MeterValuesSampledData",
+          "MeterValueSampleInterval",
+          "ResetRetries",
+          "StopTransactionOnEVSideDisconnect",
+          "StopTransactionOnInvalidId",
+          "StopTxnAlignedData",
+          "StopTxnSampledData",
+          "TransactionMessageAttempts",
+          "TransactionMessageRetryInterval",
+          "UnlockConnectorOnEVSideDisconnect"
         ]
       },
       "firmware": {

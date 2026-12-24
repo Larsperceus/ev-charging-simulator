@@ -164,10 +164,24 @@ describe('reservations', () => {
     await eventually(() => expect(t.of('StartTransaction')).toMatchObject([{ idTag: 'B', reservationId: 1 }]));
   });
 
-  it('refuses connector 0, as its configuration says', async () => {
-    const t = await setup();
-    expect(await value(t, 'ReserveConnectorZeroSupported')).toBe('false');
-    expect(await reserve(t, { connectorId: 0 })).toBe('Rejected');
+  it('keeps one connector free with a reservation for connector 0', async () => {
+    const t = await setup({ connectors: 2 });
+    expect(await value(t, 'ReserveConnectorZeroSupported')).toBe('true');
+    expect(await reserve(t, { connectorId: 0 })).toBe('Accepted');
+    expect(await reserve(t, { connectorId: 0, reservationId: 2 })).toBe('Occupied');
+    expect([t.state(1).state, t.state(2).state]).toEqual(['Available', 'Available']);
+
+    expect((await t.charger.localStart(1, 'B')).ok).toBe(true);
+    expect(await t.charger.localStart(2, 'B')).toEqual({ ok: false, reason: 'reservation_conflict' });
+    expect(await reserve(t, { connectorId: 2, reservationId: 2 })).toBe('Occupied');
+    expect((await t.charger.localStart(2, 'A')).ok).toBe(true);
+    expect(t.of('StartTransaction').map(s => s.reservationId)).toEqual([undefined, 1]);
+    expect(await reserve(t, { connectorId: 0 })).toBe('Occupied');
+
+    await t.charger.stopConnector(2);
+    expect(await reserve(t, { connectorId: 0 })).toBe('Accepted');
+    expect(await t.request('CancelReservation', { reservationId: 1 })).toEqual({ status: 'Accepted' });
+    expect((await t.charger.localStart(2, 'C')).ok).toBe(true);
   });
 
   it('follows the clock of the charger, and accepts id 0', async () => {
@@ -281,5 +295,164 @@ describe('talking to the CSMS', () => {
     await t.request('Reset', { type: 'Hard' });
     await eventually(() => expect(t.of('BootNotification')).toHaveLength(2));
     await eventually(() => expect(t.statuses().at(-1)).toBe('1:Unavailable'));
+  });
+});
+
+describe('the clock', () => {
+  const behind = (ms: number) => ({ currentTime: new Date(Date.now() - ms).toISOString() });
+  const off = (t: Context) => Math.round((t.charger.getClient().now().getTime() - Date.now()) / 60_000);
+
+  it('follows the CSMS at boot and with every heartbeat, until it is set by hand', async () => {
+    const t = await setup({}, { replies: {
+      BootNotification: () => ({ status: 'Accepted', interval: 60, ...behind(3_600_000) }), Heartbeat: () => behind(7_200_000),
+    } });
+    expect(off(t)).toBe(-60);
+    await t.request('TriggerMessage', { requestedMessage: 'Heartbeat' });
+    await eventually(() => expect(off(t)).toBe(-120));
+
+    t.charger.setClock(new Date());
+    t.forget();
+    await t.request('TriggerMessage', { requestedMessage: 'Heartbeat' });
+    await eventually(() => expect(t.of('Heartbeat')).toHaveLength(1));
+    await wait(50);
+    expect(off(t)).toBe(0);
+  });
+});
+
+describe('failing hardware', () => {
+  it('tries a reset again, and reports ResetFailure after ResetRetries', async () => {
+    const t = await setup();
+    await change(t, 'ResetRetries', '1');
+    t.charger.simulate.failNext('reset', 2);
+    expect(await t.request('Reset', { type: 'Hard' })).toEqual({ status: 'Accepted' });
+    await eventually(() => expect(t.of('StatusNotification').at(-1)).toMatchObject({ connectorId: 0, errorCode: 'ResetFailure' }));
+    expect(t.of('BootNotification')).toHaveLength(1);
+
+    t.charger.simulate.failNext('reset');
+    await t.request('Reset', { type: 'Hard' });
+    await eventually(() => expect(t.of('BootNotification')).toHaveLength(2));
+    await eventually(() => expect(t.of('StatusNotification').at(-1)).toMatchObject({ connectorId: 1, errorCode: 'NoError' }));
+  });
+
+  it('keeps the cable when the EV side is disconnected, until a card or the CSMS frees it', async () => {
+    const t = await setup();
+    await change(t, 'UnlockConnectorOnEVSideDisconnect', 'false');
+    const leave = async () => {
+      await t.charger.plugIn();
+      await t.charger.localStart(1, 'A');
+      await t.charger.unplug();
+      expect(t.state().state).toBe('Finishing');
+    };
+    await leave();
+    expect(await t.charger.stopConnector(1, 'B')).toEqual({ ok: false, reason: 'authorize_rejected' });
+    expect(await t.charger.stopConnector(1, 'A')).toEqual({ ok: true });
+    expect(t.state().state).toBe('Available');
+
+    await leave();
+    t.charger.simulate.failNext('unlock');
+    expect(await t.request('UnlockConnector', { connectorId: 1 })).toEqual({ status: 'UnlockFailed' });
+    expect(t.state().state).toBe('Finishing');
+    expect(await t.request('UnlockConnector', { connectorId: 1 })).toEqual({ status: 'Unlocked' });
+    await eventually(() => expect(t.state().state).toBe('Available'));
+  });
+});
+
+describe('measurands', () => {
+  const samples = (payload: any) => Object.fromEntries(payload.meterValue[0].sampledValue.map((s: any) => [s.measurand, `${s.value} ${s.unit ?? ''}`.trim()]));
+
+  it('covers feeding back to the grid, reactive power and intervals', async () => {
+    const t = await setup({ power: { amps: 10, volts: 200, factor: 0.8, frequency: 60 }, meter: { startWh: 0, auto: false } });
+    expect(await change(t, 'MeterValuesSampledData', [
+      'Energy.Active.Import.Register', 'Energy.Active.Export.Register', 'Energy.Reactive.Import.Register', 'Energy.Reactive.Export.Register',
+      'Energy.Active.Import.Interval', 'Energy.Active.Export.Interval', 'Energy.Reactive.Import.Interval', 'Energy.Reactive.Export.Interval',
+      'Power.Active.Import', 'Power.Active.Export', 'Power.Reactive.Import', 'Power.Reactive.Export', 'Power.Factor', 'Power.Offered',
+      'Current.Import', 'Current.Export', 'Current.Offered', 'Voltage', 'Frequency', 'Temperature', 'RPM', 'SoC',
+    ].join(','))).toBe('Accepted');
+    await t.charger.plugIn({ batteryKwh: 10, soc: 50, phases: 1 });
+    await t.charger.localStart();
+    await t.charger.fastForward(120, { intervalMinutes: 60 });
+    expect(samples(t.of('MeterValues')[1])).toMatchObject({
+      'Energy.Active.Import.Register': '3.200 kWh', 'Energy.Reactive.Import.Register': '2.400 kvarh',
+      'Energy.Active.Import.Interval': '1600 Wh', 'Energy.Reactive.Import.Interval': '1200 varh',
+      'Power.Active.Import': '1600 W', 'Power.Reactive.Import': '1200 var', 'Power.Active.Export': '0 W',
+      'Power.Factor': '0.8', Frequency: '60', RPM: '1200',
+    });
+
+    t.forget();
+    await t.charger.simulate.evExports(1);
+    expect(t.state().watts).toBe(-1000);
+    await t.charger.fastForward(60, { intervalMinutes: 60 });
+    expect(samples(t.of('MeterValues')[0])).toMatchObject({
+      'Energy.Active.Import.Register': '3.200 kWh', 'Energy.Active.Export.Register': '1.000 kWh',
+      'Energy.Active.Import.Interval': '0 Wh', 'Energy.Active.Export.Interval': '1000 Wh',
+      'Power.Active.Import': '0 W', 'Power.Active.Export': '1000 W', 'Current.Import': '0 A', 'Current.Export': '6.25 A',
+    });
+    expect(t.charger.getSoC()).toBe(72);
+    await t.charger.simulate.evExports(0);
+    expect(t.state().watts).toBe(1600);
+  });
+
+  it('stops feeding back when the battery is empty', async () => {
+    const t = await setup({ meter: { startWh: 0, auto: false } });
+    await t.charger.plugIn({ batteryKwh: 10, soc: 10 });
+    await t.charger.localStart();
+    await t.charger.simulate.evExports(2);
+    await t.charger.fastForward(60);
+    expect(t.charger.getSoC()).toBe(0);
+    expect(t.state().watts).toBe(0);
+  });
+});
+
+describe('optional configuration', () => {
+  it('delivers MaxEnergyOnInvalidId to a card that is not accepted after all', async () => {
+    const t = await setup({ power: { amps: 10, volts: 200 } }, { replies: { StartTransaction: { transactionId: 5, idTagInfo: { status: 'Invalid' } } } });
+    await change(t, 'StopTransactionOnInvalidId', 'false');
+    await change(t, 'MaxEnergyOnInvalidId', '500');
+    await t.charger.localStart();
+    expect(t.state().state).toBe('Charging');
+    await t.charger.fastForward(60);
+    expect(t.state()).toMatchObject({ state: 'SuspendedEVSE', transactionId: 5 });
+    expect(t.charger.getMeterValue()).toBe(500);
+  });
+
+  it('leaves out statuses that did not last for MinimumStatusDuration', async () => {
+    const t = await setup();
+    await change(t, 'MinimumStatusDuration', '1');
+    t.forget();
+    await t.charger.localStart();
+    expect(t.statuses()).toEqual([]);
+    await eventually(() => expect(t.statuses()).toEqual(['1:Charging']));
+    await t.charger.simulate.evPauses();
+    await t.charger.simulate.evResumes();
+    await wait(1_200);
+    expect(t.statuses()).toEqual(['1:Charging']);
+  });
+
+  it('checks the values', async () => {
+    const t = await setup();
+    expect(await change(t, 'LightIntensity', '101')).toBe('Rejected');
+    expect(await change(t, 'LightIntensity', '40')).toBe('Accepted');
+    expect(await change(t, 'BlinkRepeat', 'often')).toBe('Rejected');
+  });
+
+  it('continues when the car returns while the transaction stayed open', async () => {
+    const t = await setup();
+    await change(t, 'StopTransactionOnEVSideDisconnect', 'false');
+    await t.charger.localStart();
+    await t.charger.unplug();
+    expect(t.state().state).toBe('SuspendedEV');
+    await t.charger.plugIn();
+    expect(t.state().state).toBe('Charging');
+  });
+
+  it('every brand has the required keys and messages', async () => {
+    const { brands } = (await loadBrandProfiles())!;
+    const t = await setup();
+    const required = ['ConnectionTimeOut', 'StopTxnSampledData', 'TransactionMessageAttempts', 'ResetRetries'];
+    for (const brand of Object.values(brands)) {
+      (t.charger.getClient() as any).brandProfile = brand;
+      expect((await t.request('GetConfiguration', { key: required })).unknownKey ?? [], brand.name).toEqual([]);
+      expect(await t.request('ClearCache'), brand.name).toEqual({ status: 'Accepted' });
+    }
   });
 });

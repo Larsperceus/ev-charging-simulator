@@ -554,7 +554,7 @@ export const openApiSpec = {
           required: true,
           schema: {
             type: 'string',
-            enum: ['power-loss', 'network-loss', 'overheating', 'fault', 'emergency-stop', 'clear-fault', 'ev-disconnect', 'ev-pause', 'ev-resume', 'phase-loss'],
+            enum: ['power-loss', 'network-loss', 'overheating', 'fault', 'emergency-stop', 'clear-fault', 'ev-disconnect', 'ev-pause', 'ev-resume', 'ev-export', 'phase-loss'],
           },
         }],
         requestBody: {
@@ -574,6 +574,7 @@ export const openApiSpec = {
                   temperature: { type: 'number', default: 90, description: 'Overheating: peak temperature in Celsius' },
                   rampMs: { type: 'integer', minimum: 0, default: 0, description: 'Overheating: time to reach that temperature' },
                   phase: { type: 'string', enum: ['L1', 'L2', 'L3'], description: 'Required for phase-loss' },
+                  kw: { type: 'number', minimum: 0, default: 0, description: 'ev-export: power that the car feeds back; 0 lets it charge again' },
                   recoverAfterMs: { type: 'integer', minimum: 0, description: 'Clear the fault automatically after this time' },
                 },
               },

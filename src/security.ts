@@ -56,7 +56,7 @@ export const securityConfiguration = [
   { key: 'SupportedFileTransferProtocols', readonly: true, value: TRANSFER_PROTOCOLS.join(',') },
 ];
 
-export type FailureStep = 'firmwareDownload' | 'firmwareSignature' | 'firmwareInstall' | 'logUpload';
+export type FailureStep = 'firmwareDownload' | 'firmwareSignature' | 'firmwareInstall' | 'logUpload' | 'reset' | 'unlock';
 
 /** What the extension needs from the charger. */
 export type SecurityHost = {

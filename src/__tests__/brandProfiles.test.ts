@@ -54,7 +54,7 @@ describe('brand profiles', () => {
     const config = await loadBrandProfiles();
     const peblar = selectBrandProfile(config, 'peblar');
     expect(peblar?.name).toBe('peblar');
-    expect(isActionAllowed(peblar, 'ChangeConfiguration')).toBe(false);
+    expect(isActionAllowed(peblar, 'SetChargingProfile')).toBe(false);
     expect(isActionAllowed(peblar, 'RemoteStartTransaction')).toBe(true);
   });
 

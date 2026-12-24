@@ -20,11 +20,14 @@ It exits with 0 when the test passed, 1 when it did not, and 2 when it could not
 
 ## Many chargers
 
-| 10,000 chargers, same test | Node | Rust |
+| 10,000 chargers for 100 s, on Windows | Node | Rust |
 |---|---|---|
-| Memory, Windows | 547 MB | 116 MB |
+| Memory | 547 MB | 116 MB |
+| Processor time | 24 s | 11 s |
 
-100,000 chargers took 830 MB of memory and less than one processor core on Linux (WSL on a 13th generation i7), at 19,000 requests per second against the mock CSMS on the same computer. The operating system needs memory for the connections as well: count on 1 GB or more. This has not been measured on a Raspberry Pi.
+100,000 chargers took 830 MB of memory and about half a processor core on Linux (WSL on a 13th generation i7), at 19,000 requests per second against the mock CSMS on the same computer. The operating system needs memory for the connections as well: count on 1 GB or more. This has not been measured on a Raspberry Pi.
+
+**Processor cores.** It uses as few as the test seems to need, because the same work costs up to twice as much when it is spread over many. If the report warns that the computer was too busy, try more with `--threads=4`.
 
 **Network ports.** One IP address has about 28,000 ports on Linux and 16,000 on Windows for one CSMS address, and finding a free one gets slow well before that. Use one address per 10,000 chargers. The addresses have to exist on this computer:
 

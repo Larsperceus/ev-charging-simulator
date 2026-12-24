@@ -7,6 +7,7 @@ use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
+    pin::pin,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, SystemTime},
 };
@@ -167,9 +168,12 @@ impl Charger<'_> {
         self.heartbeat = None;
         self.boot_at = None;
         self.queue.push_back((0, Step::Boot));
+        // One timer for everything. It may go off too early, but setting it again for every message costs more.
+        let mut timer = pin!(sleep_until(Instant::now()));
         loop {
             let now = Instant::now();
             let next = self.plan(now);
+            if next < timer.deadline() || timer.deadline() <= now { timer.as_mut().reset(next); }
             if self.waiting.is_none() {
                 if let Some(request) = self.queue.pop_front() {
                     self.last_id += 1;
@@ -194,7 +198,7 @@ impl Charger<'_> {
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(error.to_string()),
                 },
-                () = sleep_until(next) => {
+                () = timer.as_mut() => {
                     if self.waiting.is_some_and(|(_, _, sent)| sent.elapsed() >= REQUEST_TIMEOUT) {
                         if let Some(request) = self.measured(Some("no answer in time")) { self.answered(request, None); }
                     }

@@ -5,19 +5,52 @@ mod config;
 mod connection;
 mod metrics;
 
+use charger::Shared;
 use config::Config;
 use metrics::{Metrics, Report};
-use std::{path::Path, process::ExitCode, sync::{atomic::AtomicUsize, Arc}, time::Duration};
-use tokio::{task::JoinSet, time::{interval, sleep, sleep_until, timeout_at, Instant}};
+use std::{collections::HashMap, path::Path, process::ExitCode, sync::{atomic::AtomicUsize, Arc}, time::Duration};
+use tokio::{runtime::Builder, task::JoinSet, time::{sleep, sleep_until, timeout_at, Instant}};
 
 const FINISH: Duration = Duration::from_secs(15);
 /// Above this, finding a free port takes the operating system so long that it slows down the test.
 const CHARGERS_PER_ADDRESS: usize = 14_000;
-const USAGE: &str = "Usage: ocpp-load <load-test.json> [--json]\n\n--json  print the report as JSON";
+const USAGE: &str = "Usage: ocpp-load <load-test.json> [--json] [--threads=<number>]\n\n--json     print the report as JSON\n--threads  how many processor cores to use, instead of what the test seems to need";
+
+/// Requests per second for one thread. A 13th generation i7 needs about 40% of a core for this.
+const REQUESTS_PER_THREAD: f64 = 20_000.0;
+/// The same for new connections per second, which take much more work with wss://.
+const SECURE_CONNECTIONS_PER_THREAD: f64 = 200.0;
+
+/// Few threads that are busy take much less processor time than many that are not.
+fn threads_needed(config: &Config) -> usize {
+    let connectors: f64 = config.chargers.iter().map(|c| f64::from(c.connectors)).sum();
+    let session = &config.session;
+    let requests = connectors * (1.0 / session.meter_interval + 8.0 / (session.minutes * 60.0 + session.pause));
+    let secure = config.chargers.iter().any(|c| c.url.as_ref().unwrap_or(&config.url).starts_with("wss:"));
+    let connecting = if secure { config.ramp_up / SECURE_CONNECTIONS_PER_THREAD } else { 0.0 };
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    ((requests / REQUESTS_PER_THREAD).max(connecting).ceil() as usize).clamp(1, available)
+}
+
+/// Measures how far this program falls behind.
+async fn watch(shared: Arc<Shared>) {
+    while Instant::now() < shared.end {
+        let before = Instant::now();
+        sleep(Duration::from_millis(20)).await;
+        shared.metrics.delay((before.elapsed().as_secs_f64() * 1e3 - 20.0).max(0.0));
+    }
+}
+
+async fn progress(shared: Arc<Shared>, begin: Instant, total: usize) {
+    loop {
+        sleep(Duration::from_secs(5)).await;
+        eprintln!("{:>5} s  {} of {total} connected", begin.elapsed().as_secs(), shared.metrics.connected_now());
+    }
+}
 
 async fn run(config: Config) -> Result<Report, String> {
     let total = config.chargers.len();
-    let mut addresses = std::collections::HashMap::new();
+    let mut addresses = HashMap::new();
     for url in config.chargers.iter().map(|c| c.url.as_ref().unwrap_or(&config.url)) {
         if !addresses.contains_key(url) { addresses.insert(url.clone(), connection::resolve(url).await?); }
     }
@@ -26,36 +59,24 @@ async fn run(config: Config) -> Result<Report, String> {
         eprintln!("Warning: {per_address} chargers per IP address of this computer. Above {CHARGERS_PER_ADDRESS} the network ports run out: use more localAddresses.");
     }
     let begin = Instant::now();
-    let end = begin + Duration::from_secs_f64((total - 1) as f64 / config.ramp_up) + config.duration;
-    let shared = Arc::new(charger::Shared {
+    let after = |chargers: usize| begin + Duration::from_secs_f64(chargers as f64 / config.ramp_up);
+    let end = after(total - 1) + config.duration;
+    let shared = Arc::new(Shared {
         session: config.session, url: config.url, addresses, local_addresses: config.local_addresses,
         tls: connection::tls()?, metrics: Metrics::default(), next_tag: AtomicUsize::new(0), end, finish: end + FINISH,
     });
-
-    let watch = tokio::spawn({
-        let shared = shared.clone();
-        async move {
-            let mut progress = interval(Duration::from_secs(5));
-            loop {
-                let before = Instant::now();
-                sleep(Duration::from_millis(20)).await;
-                if before < shared.end { shared.metrics.delay((before.elapsed().as_secs_f64() * 1e3 - 20.0).max(0.0)); }
-                if futures_util::FutureExt::now_or_never(progress.tick()).is_some() {
-                    eprintln!("{:>5} s  {} of {total} connected", begin.elapsed().as_secs(), shared.metrics.connected_now());
-                }
-            }
-        }
-    });
+    tokio::spawn(watch(shared.clone()));
+    let progress = tokio::spawn(progress(shared.clone(), begin, total));
 
     let mut running = JoinSet::new();
     for (i, charger) in config.chargers.into_iter().enumerate() {
-        sleep_until(begin + Duration::from_secs_f64(i as f64 / config.ramp_up)).await;
+        sleep_until(after(i)).await;
         let shared = shared.clone();
         running.spawn(async move { charger::run(i, charger, &shared).await });
     }
     // Leave no open transactions behind in the CSMS
     let _ = timeout_at(shared.finish + Duration::from_secs(1), async { while running.join_next().await.is_some() {} }).await;
-    watch.abort();
+    progress.abort();
     Ok(shared.metrics.report(total, (end - begin).as_secs_f64(), &config.thresholds))
 }
 
@@ -81,14 +102,22 @@ fn allow_open_files(_: u64) -> Result<(), String> { Ok(()) }
 
 fn start() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let json = args.iter().any(|arg| arg == "--json");
-    let [file] = &args.iter().filter(|arg| *arg != "--json").collect::<Vec<_>>()[..] else { return Err(USAGE.into()) };
-    if file.starts_with('-') { return Err(USAGE.into()); }
+    let (mut json, mut threads, mut file) = (false, None, None);
+    for arg in &args {
+        match arg.strip_prefix("--threads=").map(str::parse) {
+            Some(Ok(number)) if number > 0 => threads = Some(number),
+            None if arg == "--json" => json = true,
+            None if !arg.starts_with('-') && file.is_none() => file = Some(arg),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let file = file.ok_or(USAGE)?;
     let path = Path::new(file.as_str());
     let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {file}: {e}"))?;
     let config = config::parse(&text, path.parent().unwrap_or(Path::new(".")))?;
     allow_open_files(config.chargers.len() as u64 + 64)?;
-    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?.block_on(run(config))?;
+    let threads = threads.unwrap_or_else(|| threads_needed(&config));
+    let report = Builder::new_multi_thread().worker_threads(threads).enable_all().build().map_err(|e| e.to_string())?.block_on(run(config))?;
     if json { println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?); } else { print!("{}", report.text()); }
     Ok(report.passed)
 }
@@ -110,6 +139,18 @@ mod mock_csms;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_more_threads_only_for_more_work() {
+        let threads = |chargers: usize, url: &str| {
+            let test = json!({ "chargers": chargers, "csmsUrl": url, "duration": "1m", "rampUp": 400, "session": { "minutes": 1 } });
+            threads_needed(&config::parse(&test.to_string(), Path::new(".")).unwrap())
+        };
+        let available = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(threads(10_000, "ws://csms"), 1);
+        assert_eq!(threads(100_000, "ws://csms"), 2.min(available));
+        assert_eq!(threads(1, "wss://csms"), 2.min(available));
+    }
     use mock_csms::{Csms, Options};
     use serde_json::{json, Value};
 

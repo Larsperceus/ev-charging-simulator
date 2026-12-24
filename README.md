@@ -392,6 +392,7 @@ In Playwright, `withChargers(base, chargers, { strict: true })` does this after 
 ```typescript
 await charger.simulate.powerLoss({ forMs: 10_000 });          // reports StopTransaction (PowerLoss) after booting
 await charger.simulate.networkLoss({ forMs: 10_000 });        // charging continues
+await charger.simulate.reboot({ forMs: 10_000 });             // StopTransaction (Reboot) first, then restarts
 await charger.simulate.overheating();                         // HighTemperature, Faulted, transaction ends
 await charger.simulate.overheating({ reduceToAmps: 6 });      // HighTemperature, keeps charging slower
 await charger.simulate.fault('GroundFailure', { connectorId: 2, info: 'RCD tripped', recoverAfterMs: 5_000 });
@@ -404,7 +405,7 @@ await charger.simulate.phaseLoss('L2');                       // three-phase: Un
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
 ```
 
-`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
+`powerLoss()`, `networkLoss()` and `reboot()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
 
 The standalone server offers the same scenarios:
 
@@ -622,7 +623,8 @@ process.exitCode = report.passed ? 0 : 1;
 | `rampUp` | `50` | New chargers per second |
 | `duration` | | How long to go on after the ramp-up: `90s`, `10m`, `1h` |
 | `session` | | What every connector does over and over: `minutes` (5), `meterInterval` in seconds (10), `pause` in seconds (5) and `idTags` |
-| `thresholds` | | `p50`, `p95` and `p99` in milliseconds, `errors` (0.01 is 1%) and `violations` of OCPP |
+| `thresholds` | | `p50`, `p95` and `p99` in milliseconds, `errors` (0.01 is 1%), `violations` of OCPP and `recovery` after [outages](#outages-during-the-test) |
+| `events` | | [Outages during the test](#outages-during-the-test) |
 | `defaults` | | Properties for all chargers, such as `connectors` or `auth` |
 
 Sessions run in real time, unlike `fastForward()`; the ones that are still running at the end are stopped, which is not measured. For other behaviour, give a `scenario` in code, which every charger repeats:
@@ -640,6 +642,34 @@ await loadTest({
 ```
 
 The report has the response times per action, errors, violations of OCPP and sessions. All chargers run in one process: if this computer cannot keep up, `simulatorDelayMs` is high and the report warns that the response times are not reliable. Chargers remember only their last 100 messages here; change that with `keepMessages` in `defaults`.
+
+### Outages during the test
+
+A CSMS is often fine until thousands of chargers come back at once. `events` takes chargers away and measures how long the CSMS needs to accept them again:
+
+```json
+{
+  "chargers": 5000,
+  "duration": "10m",
+  "events": [
+    { "at": "3m", "type": "networkLoss", "share": 0.2, "for": "30s" },
+    { "at": "6m", "type": "powerLoss", "for": "10s", "spread": "1m" }
+  ],
+  "thresholds": { "recovery": 10000 }
+}
+```
+
+| Setting | Default | |
+|---|---|---|
+| `at` | | When, counted from the moment all chargers have started |
+| `type` | | `networkLoss`: charging goes on. `powerLoss`: transactions are cut off and reported afterwards. `reboot`: transactions are stopped first |
+| `share` | `1` | Part of the chargers, picked at random: `0.2` is 20% |
+| `for` | `5s` | How long they are away |
+| `spread` | | Lets them come back spread over this time. Without it they all come back at once |
+
+The report has a line per event with the time from connecting until the CSMS accepted the `BootNotification`. Requests and sessions that the event itself cut off do not count as errors, but a charger that does not come back does. `thresholds.recovery` is the time in milliseconds in which every charger has to be back.
+
+The CSMS notices the outage at once, because the connection is closed. It does not see a connection that stays open without an answer, as can happen with a real power loss.
 
 ### Many chargers, or a small computer
 

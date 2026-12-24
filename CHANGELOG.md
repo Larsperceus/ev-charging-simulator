@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `events` in a load test: network loss, power loss or a reboot of part of the chargers, with the time they need to come back in the report and `thresholds.recovery`. Works with both engines.
+- `charger.simulate.reboot()`: the charger restarts by itself and stops its transactions with reason `Reboot`.
+
+### Fixed
+- After a `Reset` the charger no longer tries to connect before its restart is over.
+
 ## [1.3.0] - 2026-12-24
 
 ### Added

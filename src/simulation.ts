@@ -47,6 +47,11 @@ export class ChargerSimulator {
     return this.client.dropConnection(forMs);
   }
 
+  /** The charger restarts by itself: it stops its transactions with reason Reboot and boots again. Resolves when it is back online. */
+  public reboot({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
+    return this.client.reboot(forMs);
+  }
+
   /** Any OCPP error code. Ends a running transaction and leaves the connector Faulted. */
   public async fault(errorCode: FaultCode, options: FaultOptions = {}): Promise<void> {
     await this.raise(errorCode, 'Other', options);

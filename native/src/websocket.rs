@@ -215,6 +215,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     }
 
     /// Says goodbye, and waits until the CSMS does as well.
+    pub fn stream(&self) -> &S { &self.stream }
+
     pub async fn close(mut self) {
         self.queue(CLOSE, |out| out.extend_from_slice(&1000u16.to_be_bytes()));
         if self.flush().await.is_err() { return; }

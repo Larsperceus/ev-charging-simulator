@@ -288,6 +288,8 @@ export class OcppClient {
   private violations: ProtocolViolation[] = [];
   /** Called for every request to the CSMS that was sent, with its response time. */
   public onRequestDone: ((request: { action: string; ms: number; outcome: RequestOutcome }) => void) | null = null;
+  /** Called when a connection is started, and when the CSMS accepted the BootNotification. */
+  public onConnection: ((step: 'connecting' | 'accepted') => void) | null = null;
   public readonly simulate = new ChargerSimulator(this);
   private bootTimer: NodeJS.Timeout | null = null;
   private stationState: ConnectorState = ConnectorState.Unavailable;
@@ -525,6 +527,12 @@ export class OcppClient {
     this.goOffline();
     this.cutOffTransactions('PowerLoss', states);
     return this.returnOnline(forMs);
+  }
+
+  /** Restarts by itself: transactions are stopped first. Resolves when back online after `forMs`. */
+  public async reboot(forMs = 0): Promise<void> {
+    await this.performReboot('Soft', 'Reboot', forMs);
+    if (this.shouldReconnect) await this.connect();
   }
 
   private goOffline(): void {
@@ -1198,6 +1206,7 @@ export class OcppClient {
     });
 
     this.connectPromise = connectPromise;
+    this.onConnection?.('connecting');
 
     // avoid unhandled rejection when consumers do not await .connect()
     connectPromise.catch(err => this.log.warn(`Connect failed: ${err.message}`));
@@ -1302,6 +1311,7 @@ export class OcppClient {
 
       if (this.bootStatus === 'Accepted') {
         this.connected = true;
+        this.onConnection?.('accepted');
         this.stationState = this.deriveStationState();
         if (interval) {
           this.heartbeatPeriod = interval * 1000;
@@ -1484,11 +1494,11 @@ export class OcppClient {
       this.pending.delete(requestId);
     }
   }
-  private async performReboot(type: 'Hard' | 'Soft' = 'Hard') {
+  private async performReboot(type: 'Hard' | 'Soft' = 'Hard', reason: StopTransactionReason = 'Local', downMs = this.rebootDelayMs) {
     // Stop loops, end transactions gracefully on Soft
     for (const c of this.connectors.values()) {
       if (type === 'Soft' && c.transactionId != null) {
-        await this.doStopConnector(c, 'Local'); // gracefully end
+        await this.doStopConnector(c, reason); // gracefully end
       }
     }
 
@@ -1503,18 +1513,24 @@ export class OcppClient {
       }
     }
 
-    // Disconnect WS to simulate actual reboot while keeping reconnect intent
     this.stopTimers();
     this.rejectAllPendingRequests('Charger rebooting');
-    if (this.ws && this.ws.readyState === this.ws.OPEN) this.ws.close(1000);
-    if (this.ws && this.ws.readyState === this.ws.CONNECTING) this.ws.terminate();
+    this.settleConnect(new Error('Charger rebooting'));
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.removeAllListeners(); // it would otherwise reconnect before the restart is over
+      ws.on('error', () => undefined);
+      if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+      else ws.terminate();
+    }
 
     this.connected = false;
     this.powered = false;
     this.cutOffTransactions('HardReset', statesBeforeReboot);
 
     // Wait to simulate power cycle / restart
-    await new Promise(res => setTimeout(res, this.rebootDelayMs));
+    await this.pause(downMs);
     if (!this.shouldReconnect) return; // disconnected or shut down in the meantime
 
     // Reconnect (your connect() already sends BootNotification & sets Available)

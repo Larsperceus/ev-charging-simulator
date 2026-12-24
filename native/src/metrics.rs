@@ -1,6 +1,6 @@
 //! Counting while the test runs, and the report afterwards.
 
-use crate::config::Thresholds;
+use crate::config::{Event, EventKind, Thresholds};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -57,6 +57,8 @@ struct Recorded {
     connections: Timings,
     actions: BTreeMap<&'static str, Timings>,
     errors: HashMap<String, u64>,
+    /// By event.
+    recoveries: Vec<Timings>,
     delay: Timings,
 }
 
@@ -85,6 +87,12 @@ impl Metrics {
             if let Some(problem) = problem { *r.errors.entry(format!("connect: {problem}")).or_default() += 1; }
         });
     }
+    pub fn recovery(&self, event: usize, ms: f64) {
+        self.change(|r| {
+            if r.recoveries.len() <= event { r.recoveries.resize_with(event + 1, Timings::default); }
+            r.recoveries[event].add(ms, true);
+        });
+    }
     pub fn delay(&self, ms: f64) { self.change(|r| r.delay.add(ms, true)); }
     pub fn error(&self, problem: String) { self.change(|r| *r.errors.entry(problem).or_default() += 1); }
     pub fn session(&self, problem: Option<&str>) {
@@ -100,13 +108,22 @@ impl Metrics {
     pub fn offline(&self) { self.connected.fetch_sub(1, Relaxed); }
     pub fn connected_now(&self) -> u64 { self.connected.load(Relaxed) }
 
-    pub fn report(&self, chargers: usize, seconds: f64, thresholds: &Thresholds) -> Report {
+    pub fn report(&self, chargers: usize, seconds: f64, events: &[Event], thresholds: &Thresholds) -> Report {
         let r = self.recorded.lock().unwrap();
         let sessions = Sessions { completed: self.completed.load(Relaxed), failed: self.failed.load(Relaxed) };
         let (requests, connections) = (r.requests.summary(), r.connections.summary());
-        let attempts = requests.count + connections.count + sessions.completed + sessions.failed;
+        let nobody = Timings::default();
+        let events: Vec<Recovery> = events.iter().enumerate().map(|(i, event)| {
+            let mut recovery = r.recoveries.get(i).unwrap_or(&nobody).summary();
+            recovery.failed = event.count.saturating_sub(recovery.count);
+            recovery.count = event.count;
+            Recovery { kind: event.kind, at: event.label.clone(), recovery }
+        }).collect();
+        let struck: u64 = events.iter().map(|e| e.recovery.count).sum();
+        let missing: u64 = events.iter().map(|e| e.recovery.failed).sum();
+        let attempts = requests.count + connections.count + sessions.completed + sessions.failed + struck;
         let error_rate = if attempts == 0 { 1.0 }
-            else { (requests.failed + connections.failed + sessions.failed) as f64 / attempts as f64 };
+            else { (requests.failed + connections.failed + sessions.failed + missing) as f64 / attempts as f64 };
 
         let mut exceeded = Vec::new();
         if requests.count == 0 { exceeded.push("not a single request reached the CSMS".to_string()); }
@@ -118,6 +135,16 @@ impl Metrics {
                 exceeded.push(format!("{name} is {}{unit}, the limit is {limit}{unit}", round(actual, 4)));
             }
         }
+        if let Some(limit) = thresholds.recovery {
+            for Recovery { kind, at, recovery } in &events {
+                let kind = kind.name();
+                if recovery.failed > 0 {
+                    exceeded.push(format!("{} of {} chargers did not come back after the {kind} at {at}", recovery.failed, recovery.count));
+                } else if recovery.max > limit {
+                    exceeded.push(format!("recovery from the {kind} at {at} took {} ms, the limit is {limit} ms", recovery.max));
+                }
+            }
+        }
         let mut errors: Vec<Occurrence> = r.errors.iter()
             .map(|(problem, count)| Occurrence { problem: problem.clone(), count: *count }).collect();
         errors.sort_by(|a, b| b.count.cmp(&a.count));
@@ -126,13 +153,20 @@ impl Metrics {
             seconds: round(seconds, 1), requests_per_second: round(requests.count as f64 / seconds, 1),
             error_rate: round(error_rate, 4), sessions, requests, connections,
             actions: r.actions.iter().map(|(action, timings)| (*action, timings.summary())).collect(),
-            errors, violations: [], simulator_delay_ms: r.delay.percentile(0.99),
+            events, errors, violations: [], simulator_delay_ms: r.delay.percentile(0.99),
         }
     }
 }
 
 #[derive(Serialize)]
 pub struct Sessions { completed: u64, failed: u64 }
+#[derive(Serialize)]
+pub struct Recovery {
+    #[serde(rename = "type")]
+    kind: EventKind,
+    at: String,
+    recovery: Summary,
+}
 #[derive(Serialize)]
 pub struct Occurrence { problem: String, count: u64 }
 
@@ -150,6 +184,7 @@ pub struct Report {
     requests: Summary,
     connections: Summary,
     actions: BTreeMap<&'static str, Summary>,
+    events: Vec<Recovery>,
     errors: Vec<Occurrence>,
     violations: [Occurrence; 0],
     simulator_delay_ms: f64,
@@ -170,6 +205,7 @@ impl Report {
         row("all requests", &self.requests);
         for (action, summary) in &self.actions { row(&format!("  {action}"), summary); }
         row("connecting", &self.connections);
+        for Recovery { kind, at, recovery } in &self.events { row(&format!("back after {} at {at}", kind.name()), recovery); }
         if !self.errors.is_empty() { out.push_str("\nErrors\n"); }
         for Occurrence { problem, count } in self.errors.iter().take(10) { let _ = writeln!(out, "  {count}x {problem}"); }
         if self.simulator_delay_ms > 100.0 {
@@ -197,10 +233,10 @@ mod tests {
     fn fails_without_requests_and_above_a_threshold() {
         let metrics = Metrics::default();
         let limits = Thresholds { p95: Some(10.0), errors: Some(0.1), ..Default::default() };
-        assert!(!metrics.report(1, 1.0, &Thresholds::default()).passed);
+        assert!(!metrics.report(1, 1.0, &[], &Thresholds::default()).passed);
         metrics.request("Heartbeat", 5.0, None);
-        assert!(metrics.report(1, 1.0, &limits).passed);
+        assert!(metrics.report(1, 1.0, &[], &limits).passed);
         metrics.request("Heartbeat", 50.0, Some("no answer in time"));
-        assert_eq!(metrics.report(1, 1.0, &limits).exceeded, ["p95 is 49.9 ms, the limit is 10 ms", "errors is 0.5, the limit is 0.1"]);
+        assert_eq!(metrics.report(1, 1.0, &[], &limits).exceeded, ["p95 is 49.9 ms, the limit is 10 ms", "errors is 0.5, the limit is 0.1"]);
     }
 }

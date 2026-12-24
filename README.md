@@ -350,6 +350,32 @@ expect(charger.messages({ action: 'StartTransaction', dir: 'send' })).toHaveLeng
 
 `waitForCall()` and `waitForMessage()` also match messages that already arrived, and hand out each message once: waiting twice waits for two messages. Use `clearMessages()` for a clean slate. On a timeout the error lists the messages that were exchanged.
 
+#### Matchers
+
+```typescript
+// Playwright
+import { expect as baseExpect } from '@playwright/test';
+import { chargerMatchers } from 'ev-charging-simulator';
+export const expect = baseExpect.extend(chargerMatchers);
+
+await expect(left).toBeCharging();
+await expect(left).toHaveStatus('Faulted', { connectorId: 2, timeout: 10_000 });
+await expect(left).toHaveReceived('SetChargingProfile', { connectorId: 1 }); // at least these fields
+await expect(left).toHaveSent('StopTransaction', { reason: 'Remote' });
+await expect(left).not.toHaveReceived('Reset');
+```
+
+They wait up to 5 seconds, so always use `await`. The exception is `.not` with messages, which looks at the messages so far. A failure shows the actual status or messages. `clearMessages()` starts with a clean slate.
+
+In Vitest call `expect.extend(chargerMatchers)`, and add the types once:
+
+```typescript
+import type { ChargerMatchers } from 'ev-charging-simulator';
+declare module 'vitest' {
+  interface Matchers<T> extends ChargerMatchers<T> {}
+}
+```
+
 ### Checking the CSMS against OCPP 1.6
 
 The charger checks every request and answer of the CSMS: missing and unknown fields, types, lengths, allowed values, and dates without a time zone. It carries on as well as it can, like a real charger, and remembers what was wrong:

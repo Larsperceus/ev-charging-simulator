@@ -221,7 +221,7 @@ mod tests {
         })).await;
         let errors = report["errors"].to_string();
         assert!(errors.contains("connection dropped"), "{errors}");
-        assert!(csms.of("BootNotification").len() > 1);
+        assert_eq!(csms.of("BootNotification").len(), 1); // OCPP-J: not again after losing only the connection
         let mut open: Vec<i64> = (1..=csms.of("StartTransaction").len() as i64).collect();
         for (_, p) in csms.of("StopTransaction") { open.retain(|id| Some(*id) != p["transactionId"].as_i64()); }
         assert!(open.is_empty(), "{open:?}");
@@ -237,8 +237,8 @@ mod tests {
             assert_eq!((&report["passed"], &report["errors"], &report["sessions"]["failed"]), (&json!(true), &json!([]), &json!(0)), "{report:#}");
             let event = &report["events"][0];
             assert_eq!((&event["type"], &event["at"], &event["recovery"]["count"], &event["recovery"]["failed"]), (&json!(kind), &json!("600ms"), &json!(4), &json!(0)));
-            assert!(event["recovery"]["p50"].as_f64() > Some(18.0), "{event}");
-            assert_eq!(csms.of("BootNotification").len(), 14);
+            if kind != "networkLoss" { assert!(event["recovery"]["p50"].as_f64() > Some(18.0), "{event}"); }
+            assert_eq!(csms.of("BootNotification").len(), if kind == "networkLoss" { 10 } else { 14 });
             let (starts, stops) = (csms.of("StartTransaction"), csms.of("StopTransaction"));
             assert_eq!((starts.len(), stops.len()), if kind == "networkLoss" { (10, 10) } else { (14, 14) }, "{kind}");
             let mut found: Vec<&str> = stops.iter().map(|(_, p)| p["reason"].as_str().unwrap()).collect();

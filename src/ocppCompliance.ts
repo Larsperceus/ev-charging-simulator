@@ -155,12 +155,14 @@ const ERROR_CODES = [
 
 const compiled = new Map<Schema, ValidateFunction>();
 
-function check(schema: Schema | undefined, payload: unknown): string[] {
+function errorsIn(schema: Schema | undefined, payload: unknown): ErrorObject[] {
   if (!schema) return []; // a vendor's own action
   let validate = compiled.get(schema);
   if (!validate) compiled.set(schema, validate = ajv.compile(schema));
-  return validate(payload) ? [] : (validate.errors ?? []).map(describe);
+  return validate(payload) ? [] : validate.errors ?? [];
 }
+
+const check = (schema: Schema | undefined, payload: unknown) => errorsIn(schema, payload).map(describe);
 
 function describe({ instancePath, keyword, params, message }: ErrorObject): string {
   const field = instancePath.slice(1).replace(/\/(\d+)/g, '[$1]').replaceAll('/', '.');
@@ -173,6 +175,29 @@ function describe({ instancePath, keyword, params, message }: ErrorObject): stri
     default: return `${field || 'the payload'} ${message}`;
   }
 }
+
+export type Refusal = { code: string; message: string };
+
+/** The error code that OCPP-J has for a payload with these errors. */
+export function refusalOf(errors: ErrorObject[] | null | undefined): Refusal | null {
+  if (!errors?.length) return null;
+  const codeOf = ({ keyword, instancePath }: ErrorObject) => {
+    if (keyword === 'type') return instancePath === '' ? 'FormationViolation' : 'TypeConstraintViolation';
+    if (keyword === 'required') return 'ProtocolError';
+    if (keyword === 'minItems' || keyword === 'maxItems') return 'OccurenceConstraintViolation';
+    return 'PropertyConstraintViolation';
+  };
+  // What is missing or of the wrong type says more than a value that is out of range
+  const first = errors.find(error => codeOf(error) !== 'PropertyConstraintViolation') ?? errors[0];
+  return { code: codeOf(first), message: describe(first) };
+}
+
+/**
+ * Why the charger cannot handle a request. It overlooks extra fields and a date without a time zone, and answers
+ * an unknown requestedMessage with the status NotImplemented.
+ */
+export const refuseRequest = (action: string, payload: unknown) => refusalOf(errorsIn(requests[action], payload).filter(
+  ({ keyword, instancePath }) => !['additionalProperties', 'format'].includes(keyword) && !(keyword === 'enum' && instancePath === '/requestedMessage')));
 
 export const isKnownRequest = (action: string) => Object.hasOwn(requests, action);
 export const checkRequest = (action: string, payload: unknown) => check(requests[action], payload);

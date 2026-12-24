@@ -129,21 +129,16 @@ describe('OcppClient state transitions', () => {
 
   it('rejects pending requests when disconnecting', async () => {
     const client = createClient() as any;
-    const timeout = setTimeout(() => undefined, 10_000);
-    const rejectSpy = vi.fn();
-
-    client.pending.set('req-1', {
-      action: 'Heartbeat',
-      timeout,
-      resolve: vi.fn(),
-      reject: rejectSpy,
-    });
+    delete client.sendCall;
+    client.rawSend = vi.fn();
+    const requests = [client.sendHeartbeat(), client.dataTransfer('Vendor')]; // the second waits for the first
+    const outcomes = Promise.allSettled(requests);
 
     await client.disconnectWs();
 
-    expect(rejectSpy).toHaveBeenCalledTimes(1);
+    expect((await outcomes).map(o => o.status)).toEqual(['rejected', 'rejected']);
+    expect(client.rawSend).toHaveBeenCalledTimes(1);
     expect(client.pending.size).toBe(0);
-    clearTimeout(timeout);
   });
 
   it('schedules reconnect with bounded backoff delay', () => {
@@ -356,21 +351,22 @@ describe('OcppClient state transitions', () => {
   it('supports trigger message accepted variants through public API', async () => {
     const client = createClient() as any;
     client.sendHeartbeat = vi.fn(async () => ({ status: 'Accepted' }));
-    client.sendBootNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.sendStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.sendMeterValues = vi.fn(async () => ({ status: 'Accepted' }));
     client.diagnosticsStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.firmwareStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
 
     expect((await client.applyTriggerMessage({ requestedMessage: 'Heartbeat' })).status).toBe('Accepted');
+    client.connected = false;
     expect((await client.applyTriggerMessage({ requestedMessage: 'BootNotification' })).status).toBe('Accepted');
+    client.connected = true;
+    expect((await client.applyTriggerMessage({ requestedMessage: 'BootNotification' })).status).toBe('Rejected');
     expect((await client.applyTriggerMessage({ requestedMessage: 'StatusNotification', connectorId: 1 })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'MeterValues', connectorId: 1 })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'DiagnosticsStatusNotification' })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'FirmwareStatusNotification' })).status).toBe('Accepted');
 
     expect(client.sendHeartbeat).toHaveBeenCalled();
-    expect(client.sendBootNotification).toHaveBeenCalled();
     expect(client.sendStatusNotification).toHaveBeenCalled();
     expect(client.sendMeterValues).toHaveBeenCalled();
     expect(client.diagnosticsStatusNotification).toHaveBeenCalled();

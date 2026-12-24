@@ -1,5 +1,10 @@
 import { LOCAL_LIST_MAX, SEND_LOCAL_LIST_MAX } from './localList.js';
 
+/** Meter values in the transactionData of a StopTransaction. */
+export const MAX_STOP_SAMPLES = 1_000;
+
+export const TRANSFER_PROTOCOLS = ['HTTP', 'HTTPS', 'FTP', 'FTPS'];
+
 export const defaultConfiguration = [
   // ── Core Profile ──────────────────────────────────────────────────
   { key: 'HeartbeatInterval', readonly: false, value: '30' },
@@ -25,6 +30,8 @@ export const defaultConfiguration = [
   { key: 'LightIntensity', readonly: false, value: '100' }, // there is no light, but the CSMS can set it
   { key: 'BlinkRepeat', readonly: false, value: '3' },
   { key: 'UnlockConnectorOnEVSideDisconnect', readonly: false, value: 'true' },
+  { key: 'MessageTimeout', readonly: false, value: '15' },
+  { key: 'StopTransactionMaxMeterValues', readonly: true, value: String(MAX_STOP_SAMPLES) },
   { key: 'TransactionMessageAttempts', readonly: false, value: '3' },
   { key: 'TransactionMessageRetryInterval', readonly: false, value: '30' },
 
@@ -54,6 +61,7 @@ export const defaultConfiguration = [
 
   // ── Alfen-specific ────────────────────────────────────────────────
   { key: 'PW-SetChargerPassword', readonly: false, value: '' },
+  { key: 'SupportedFileTransferProtocols', readonly: true, value: TRANSFER_PROTOCOLS.join(',') },
   { key: 'WebSocketPingInterval', readonly: false, value: '30' },
   { key: 'AllowOfflineTxForUnknownId', readonly: false, value: 'false' },
   { key: 'MeterValuesAlignedData', readonly: false, value: 'Energy.Active.Import.Register' },

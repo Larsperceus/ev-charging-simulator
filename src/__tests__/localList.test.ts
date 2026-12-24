@@ -38,7 +38,7 @@ describe('updating the list', () => {
     expect(await send(t, 5, 'Differential', [card('A')])).toEqual({ status: 'VersionMismatch' });
     expect(await send(t, 6, 'Full', [card('B', accepted), card('C')])).toEqual({ status: 'Failed' });
     expect(await send(t, 6, 'Full', Array.from({ length: 1_001 }, (_, i) => card(`T${i}`, accepted)))).toEqual({ status: 'Failed' });
-    expect(await send(t, 6, 'Replace', [])).toEqual({ error: 'FormationViolation' });
+    expect(await send(t, 6, 'Replace', [])).toEqual({ error: 'PropertyConstraintViolation' });
     expect(t.charger.getLocalList()).toEqual({ version: 5, entries: [card('A', accepted)] });
 
     await configure(t, 'LocalAuthListEnabled', 'false');

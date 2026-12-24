@@ -19,6 +19,11 @@ export type ChargerProperties = EvseConfigEntry & {
   tls?: TlsOptions;
   /** Turns on the security extension of OCPP 1.6. */
   security?: boolean | SecurityOptions;
+  /**
+   * Really downloads firmware and uploads diagnostics and logs, over HTTP(S). Off by default, because the charger
+   * then opens every address that the CSMS gives.
+   */
+  transferFiles?: boolean;
   /** How many messages to remember. Default 10000. */
   keepMessages?: number;
 };
@@ -118,6 +123,7 @@ export class Charger {
     this.client.tls = properties.tls ?? {};
     if (properties.security) this.client.enableSecurity(properties.security === true ? {} : properties.security);
 
+    if (properties.transferFiles) this.client.enableFileTransfer();
     if (properties.keepMessages !== undefined) this.client.messages.limit = Math.max(1, properties.keepMessages);
 
     if (properties.meter) {

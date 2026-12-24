@@ -21,7 +21,7 @@ describe('working offline', () => {
     expect(t.received).toEqual([]);
 
     await outage;
-    expect(t.received[0].action).toBe('BootNotification');
+    expect(t.of('BootNotification')).toEqual([]);
     expect(summary(t)).toEqual(['MeterValues:100', 'MeterValues:100', 'MeterValues:100', 'StopTransaction:100']);
     expect(t.of('MeterValues').map(m => m.meterValue[0].timestamp.slice(0, 16)))
       .toEqual(['2026-01-01T20:15', '2026-01-01T20:30', '2026-01-01T20:30']);
@@ -37,7 +37,8 @@ describe('working offline', () => {
 
     const outage = t.charger.simulate.networkLoss({ forMs: 50 });
     expect(await t.charger.localStart(1, 'UNKNOWN')).toEqual({ ok: false, reason: 'not_connected' });
-    expect(await t.charger.localStart(1, 'KNOWN')).toEqual({ ok: true, transactionId: -1 });
+    expect(await t.charger.localStart(1, 'KNOWN')).toEqual({ ok: true, transactionId: expect.any(Number) });
+    expect(t.state().transactionId).toBeLessThan(0);
     await t.charger.fastForward(15);
     await t.charger.stopConnector();
     await t.charger.localStart(1, 'KNOWN');

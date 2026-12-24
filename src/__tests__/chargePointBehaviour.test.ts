@@ -76,14 +76,13 @@ describe('reconnect and reset', () => {
     t.calls.length = 0;
 
     t.drop();
+    await vi.waitFor(() => expect(t.charger.isConnected()).toBe(false));
+    await t.charger.simulate.fault('WeakSignal', { connectorId: 1 });
 
-    await vi.waitFor(() => expect(t.of('StatusNotification')).toHaveLength(3), 3000);
-    expect(t.of('StatusNotification')).toMatchObject([
-      { connectorId: 0, status: 'Available' },
-      { connectorId: 1, status: 'Available' },
-      { connectorId: 2, status: 'Charging' },
-    ]);
-    expect(t.charger.getState()).toBe(ConnectorState.Charging);
+    await vi.waitFor(() => expect(t.of('StatusNotification')).toHaveLength(1), 3000);
+    // OCPP-J: no second boot, and only the status that changed in the meantime
+    expect(t.of('BootNotification')).toEqual([]);
+    expect(t.of('StatusNotification')).toMatchObject([{ connectorId: 1, errorCode: 'WeakSignal' }]);
     await vi.waitFor(() => expect(t.of('MeterValues')[0]).toMatchObject({ connectorId: 2, transactionId: 100 }));
   });
 
@@ -95,8 +94,10 @@ describe('reconnect and reset', () => {
 
     await t.charger.reconnect();
 
-    expect(t.of('BootNotification')).toHaveLength(2);
-    expect(t.of('StatusNotification').at(-1)).toMatchObject({ status: 'Charging' });
+    expect(t.of('BootNotification')).toHaveLength(1);
+    expect(t.charger.getState()).toBe(ConnectorState.Charging);
+    await t.charger.stopConnector();
+    expect(t.of('StopTransaction')).toMatchObject([{ transactionId: 100 }]);
   });
 
   it('reports a transaction cut off by a hard reset after the restart', async () => {
@@ -191,7 +192,7 @@ describe('ChangeAvailability during a transaction', () => {
 describe('advertised capabilities', () => {
   it('accepts a standard UpdateFirmware on a non-Alfen charger', async () => {
     const t = await setup();
-    t.charger.getClient().setFirmwareTimings({ downloadMs: 1, installMs: 1 });
+    t.charger.getClient().setFirmwareTimings({ downloadMs: 100, installMs: 1 });
     const update = { location: 'https://example.test/fw-2.0.0.bin', retrieveDate: new Date().toISOString() };
 
     expect((await t.request('UpdateFirmware', update)).slice(0, 1).concat((await t.request('UpdateFirmware', update))[0])).toEqual([3, 4]);

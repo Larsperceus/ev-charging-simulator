@@ -29,6 +29,10 @@ export type FirmwareManagerOptions = {
   onStatus: (status: Exclude<FirmwareStatus, 'Idle'>) => Promise<void> | void;
   onInstalled: (version: string) => void;
   onVersionResolve: (location: string) => string;
+  /** Really downloads the file, on top of the time in the schedule. Rejects when that fails. */
+  download?: (location: string) => Promise<unknown>;
+  /** The update is over, installed or not. */
+  onDone?: () => void;
   /** Runs before installing, e.g. to let transactions end. Answers false to give up. */
   beforeInstall?: () => Promise<boolean>;
   /** Restarts the charger with the new version, before it reports Installed. */
@@ -82,7 +86,8 @@ export class FirmwareManager {
       this.scheduleTransition(0, 'Downloading', async () => {
         await this.options.onStatus('Downloading');
 
-        const downloadFails = fails('download');
+        let downloadFails = fails('download');
+        if (!downloadFails) await this.options.download?.(job.location).catch(() => { downloadFails = true; });
         this.scheduleTransition(schedule.downloadMs, downloadFails ? 'DownloadFailed' : 'Downloaded', async () => {
           if (downloadFails) {
             await this.options.onStatus('DownloadFailed');
@@ -91,13 +96,13 @@ export class FirmwareManager {
               this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
               return;
             }
-            this.busy = false;
+            this.finish();
             return;
           }
 
           await this.options.onStatus('Downloaded');
           if (this.options.beforeInstall && !await this.options.beforeInstall()) {
-            this.busy = false;
+            this.finish();
             return;
           }
 
@@ -113,14 +118,14 @@ export class FirmwareManager {
                   this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
                   return;
                 }
-                this.busy = false;
+                this.finish();
                 return;
               }
 
               this.options.onInstalled(job.version ?? this.options.onVersionResolve(job.location));
               await this.options.reboot?.();
               await this.options.onStatus('Installed');
-              this.busy = false;
+              this.finish();
             });
           });
         });
@@ -131,6 +136,11 @@ export class FirmwareManager {
     this.scheduleTransition(startDelay, this.state, runAttempt);
 
     return true;
+  }
+
+  private finish(): void {
+    this.busy = false;
+    this.options.onDone?.();
   }
 
   private scheduleTransition(delayMs: number, next: FirmwareStatus, fn: () => Promise<void> | void) {

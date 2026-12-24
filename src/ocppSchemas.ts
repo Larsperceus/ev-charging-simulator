@@ -1,4 +1,5 @@
 import AjvModule from 'ajv';
+import { refusalOf, refuseRequest, type Refusal } from './ocppCompliance.js';
 import type { JSONSchemaType, Options as AjvOptions, ValidateFunction } from 'ajv';
 
 type AjvCompiler = { compile(schema: unknown): ValidateFunction };
@@ -270,17 +271,11 @@ const validators = {
   SendLocalList: ajv.compile(sendLocalListSchema)
 } as const;
 
-type ValidationResult = { valid: true } | { valid: false; message: string };
+type ValidationResult = { valid: true } | ({ valid: false } & Refusal);
 
+/** Whether the charger can handle this request of the CSMS. */
 export function validateCsCall(action: string, payload: unknown): ValidationResult {
   const validator = (validators as Record<string, ValidateFunction>)[action];
-  if (!validator) return { valid: true };
-
-  const ok = validator(payload);
-  if (ok) return { valid: true };
-
-  const message = validator.errors?.[0]?.message
-    ? `${action} ${validator.errors[0].message}`
-    : `${action} payload invalid`;
-  return { valid: false, message };
+  const refusal = refuseRequest(action, payload) ?? (validator && !validator(payload) ? refusalOf(validator.errors) : null);
+  return refusal ? { valid: false, ...refusal } : { valid: true };
 }

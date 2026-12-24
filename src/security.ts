@@ -1,4 +1,4 @@
-import { X509Certificate, createPrivateKey, generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { X509Certificate, constants, createPrivateKey, generateKeyPairSync, verify, type KeyObject } from 'node:crypto';
 import { checkServerIdentity, rootCertificates, type ConnectionOptions, type PeerCertificate } from 'node:tls';
 import {
   certificateProblem, chainProblem, commonNameOf, createSigningRequest, hashData, parseCertificates, plainSerial,
@@ -6,6 +6,7 @@ import {
 } from './certificates.js';
 import type { OcppPayload, TlsOptions } from './ocppClient.js';
 import type { FirmwareSchedule } from './firmwareManager.js';
+import { TRANSFER_PROTOCOLS } from './ocppConfig.js';
 
 export type SecurityProfile = 0 | 1 | 2 | 3;
 
@@ -41,7 +42,6 @@ export const SECURITY_ACTIONS = [
 const MAX_CERTIFICATES = 20;
 const MAX_CHAIN_SIZE = 10_000;
 const MAX_LOG = 1_000;
-const TRANSFER_PROTOCOLS = ['HTTP', 'HTTPS', 'FTP', 'FTPS'];
 
 export const securityConfiguration = [
   { key: 'SecurityProfile', readonly: false, value: '0' },
@@ -53,7 +53,6 @@ export const securityConfiguration = [
   { key: 'CertificateStoreMaxLength', readonly: true, value: String(MAX_CERTIFICATES) },
   { key: 'CertSigningWaitMinimum', readonly: false, value: '60' },
   { key: 'CertSigningRepeatTimes', readonly: false, value: '3' },
-  { key: 'SupportedFileTransferProtocols', readonly: true, value: TRANSFER_PROTOCOLS.join(',') },
 ];
 
 export type FailureStep = 'firmwareDownload' | 'firmwareSignature' | 'firmwareInstall' | 'logUpload' | 'reset' | 'unlock';
@@ -67,7 +66,7 @@ export type SecurityHost = {
   rebootsAfterFirmware: boolean;
   now(): Date;
   isConnected(): boolean;
-  password(): string | undefined;
+  password(): string | Buffer | undefined;
   config(key: string): string;
   setConfig(key: string, value: string): void;
   call(action: string, payload: OcppPayload): Promise<OcppPayload>;
@@ -80,6 +79,13 @@ export type SecurityHost = {
   installFirmware(location: string): void;
   takeFailure(step: FailureStep): boolean;
   trigger(payload: { requestedMessage: string; connectorId?: number }): Answer;
+  /** Nobody can start charging in between. */
+  holdConnectors(): void;
+  releaseConnectors(): void;
+  /** Undefined when the charger does not really transfer files. Rejects when the download fails. */
+  download(location: string): Promise<Buffer | undefined>;
+  /** Without a text, the log of all messages. */
+  upload(location: string, fileName: string, text?: string): Promise<void>;
   warn(message: string): void;
 };
 
@@ -99,6 +105,15 @@ type GetLog = { logType: 'DiagnosticsLog' | 'SecurityLog'; requestId: number; re
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const canTransfer = (location: string) =>
   URL.canParse(location) && TRANSFER_PROTOCOLS.includes(new URL(location).protocol.slice(0, -1).toUpperCase());
+
+/** RSA-PSS or ECDSA over the whole file, with SHA-256. */
+function isSignedBy(certificate: string, file: Buffer, signature: string): boolean {
+  const key = parseCertificates(certificate)[0].publicKey;
+  const padding = key.asymmetricKeyType === 'ec'
+    ? {}
+    : { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_AUTO };
+  return verify('sha256', file, { key, ...padding }, Buffer.from(signature, 'base64'));
+}
 
 /** The security extension of OCPP 1.6, after "Improved security for OCPP 1.6-J" edition 4. */
 export class Security {
@@ -490,7 +505,9 @@ export class Security {
       status: running ? 'AcceptedCanceled' : 'Accepted',
       then: async () => {
         await this.runUpdate(job, request);
-        if (this.update === job) this.update = null;
+        if (this.update !== job) return;
+        this.update = null;
+        this.host.releaseConnectors();
       },
     };
   }
@@ -505,10 +522,13 @@ export class Security {
 
     if (this.isFuture(firmware.retrieveDateTime)) report('DownloadScheduled');
     if (!await this.waitUntil(job, firmware.retrieveDateTime)) return;
+    let file: Buffer | undefined;
     for (let attempt = 0; ; attempt += 1) {
       report('Downloading');
-      const fails = this.host.takeFailure('firmwareDownload');
+      let fails = this.host.takeFailure('firmwareDownload');
       if (!await this.wait(job, downloadMs)) return;
+      if (!fails) file = await this.host.download(firmware.location).catch(() => { fails = true; return undefined; });
+      if (job.cancelled) return;
       if (!fails) break;
       if (attempt >= retries) return report('DownloadFailed');
       if (!await this.wait(job, retryInterval * 1000)) return;
@@ -516,7 +536,8 @@ export class Security {
     report('Downloaded');
 
     const isBase64 = /^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(firmware.signature);
-    if (!isBase64 || this.host.takeFailure('firmwareSignature')) {
+    const isSigned = isBase64 && (!file || isSignedBy(firmware.signingCertificate, file, firmware.signature));
+    if (this.host.takeFailure('firmwareSignature') || !isSigned) {
       report('InvalidSignature');
       return this.record('InvalidFirmwareSignature', firmware.location, true);
     }
@@ -533,6 +554,7 @@ export class Security {
 
     if (this.host.rebootsAfterFirmware) {
       // Charging goes on during the installation, but not during a restart
+      this.host.holdConnectors();
       while (this.host.isCharging()) if (!await this.wait(job, 100)) return;
       job.locked = true;
       report('InstallRebooting');
@@ -553,22 +575,26 @@ export class Security {
     const job: Job = { requestId: request.requestId, status: 'Uploading', cancelled: false };
     this.upload = job;
     const name = request.logType === 'SecurityLog' ? 'security' : 'diagnostics';
+    const filename = `${name}-${this.host.chargerId}-${this.host.now().getTime()}.log`.slice(-255);
     return {
       status: running ? 'AcceptedCanceled' : 'Accepted',
-      filename: `${name}-${this.host.chargerId}-${this.host.now().getTime()}.log`.slice(-255),
+      filename,
       then: async () => {
-        const status = await this.runUpload(job, request);
+        const status = await this.runUpload(job, request, filename);
         if (this.upload === job) this.upload = null;
         if (status) this.send('LogStatusNotification', { status, requestId: job.requestId });
       },
     };
   }
 
-  private async runUpload(job: Job, { retries = 0, retryInterval = 0 }: GetLog): Promise<string | undefined> {
+  private async runUpload(job: Job, { log, logType, retries = 0, retryInterval = 0 }: GetLog, filename: string): Promise<string | undefined> {
     for (let attempt = 0; ; attempt += 1) {
       this.send('LogStatusNotification', { status: 'Uploading', requestId: job.requestId });
-      const fails = this.host.takeFailure('logUpload');
+      let fails = this.host.takeFailure('logUpload');
       if (!await this.wait(job, 250)) return undefined;
+      const text = logType === 'SecurityLog' ? this.log.map(event => JSON.stringify(event)).join('\n') : undefined;
+      if (!fails) await this.host.upload(log.remoteLocation, filename, text).catch(() => { fails = true; });
+      if (job.cancelled) return undefined;
       if (!fails) return 'Uploaded';
       if (attempt >= retries) return 'UploadFailure';
       if (!await this.wait(job, retryInterval * 1000)) return undefined;

@@ -249,8 +249,8 @@ describe('managing profiles', () => {
       profile(Array.from({ length: 49 }, (_, i) => [i, 16] as Period)),
     ];
     for (const p of refused) expect(await set(t, 0, p)).toEqual({ status: 'Rejected' });
-    expect(await set(t, 9, profile([[0, 16]]))).toEqual({ status: 'Rejected' });
-    expect(await set(t, 1, profile([]))).toEqual({ error: 'FormationViolation' });
+    expect(await set(t, 9, profile([[0, 16]]))).toEqual({ error: 'PropertyConstraintViolation' });
+    expect(await set(t, 1, profile([]))).toEqual({ error: 'OccurenceConstraintViolation' });
     for (let stackLevel = 0; stackLevel <= 10; stackLevel++) {
       const status = stackLevel < 10 ? 'Accepted' : 'Rejected'; // 20 installed by then
       expect(await set(t, 1, profile([[0, 16]], { stackLevel }))).toEqual({ status });

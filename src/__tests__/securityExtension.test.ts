@@ -22,7 +22,11 @@ const read = async (t: Context, key: string) => (await t.request('GetConfigurati
 const install = (t: Context, pem: string, certificateType = 'CentralSystemRootCertificate') =>
   t.request('InstallCertificate', { certificateType, certificate: pem });
 const eventually = <T>(check: () => T) => vi.waitFor(check, 5_000);
-const boots = (t: Context, count: number) => eventually(() => expect(t.of('BootNotification')).toHaveLength(count));
+/** Waits until the charger is online on its nth connection. */
+const connections = (t: Context, count: number) => eventually(() => {
+  expect(t.requests).toHaveLength(count);
+  expect(t.charger.isConnected()).toBe(true);
+});
 const serialOf = (pem: string) => new X509Certificate(pem).serialNumber;
 
 /** A charger that connects with a client certificate. */
@@ -56,7 +60,7 @@ describe('turning it on', () => {
 
   it('checks the requests and answers of the CSMS', async () => {
     const t = await setup({ security: true }, { replies: { SecurityEventNotification: { status: 'Accepted' } } });
-    expect(await t.request('GetLog', { logType: 'SecurityLog', log: { remoteLocation: 'https://x.test/' } })).toEqual({ error: 'FormationViolation' });
+    expect(await t.request('GetLog', { logType: 'SecurityLog', log: { remoteLocation: 'https://x.test/' } })).toEqual({ error: 'ProtocolError' });
     await eventually(() => expect(t.charger.getProtocolViolations().map(v => `${v.action}: ${v.problem}`)).toEqual(expect.arrayContaining([
       'GetLog: requestId is missing', 'SecurityEventNotification: status is not part of OCPP 1.6',
     ])));
@@ -134,7 +138,7 @@ describe('the certificate of the CSMS', () => {
     t.charger.setClock(new Date('2050-01-01T00:00:00Z'));
     await expect(t.charger.connect()).rejects.toThrow('certificate has expired');
     t.charger.setClock(new Date());
-    await boots(t, 1);
+    await connections(t, 1);
   });
 
   it('refuses a wildcard certificate only when told to', async () => {
@@ -189,7 +193,7 @@ describe('the certificate of the charger', () => {
     const intermediate = issue('Intermediate', { issuer: root, ca: true });
     const pem = signRequest(t.of('SignCertificate')[0].csr, 'EVSE-T', { issuer: intermediate });
     expect(await t.request('CertificateSigned', { certificateChain: pem + intermediate.pem })).toEqual({ status: 'Accepted' });
-    await boots(t, 2);
+    await connections(t, 2);
     expect(t.clientCertificates).toEqual([serialOf(old.pem), serialOf(pem)]);
     expect(events(t)).toEqual(['StartupOfTheDevice']);
   });
@@ -225,7 +229,7 @@ describe('the certificate of the charger', () => {
     expect((await install(t, otherRoot.pem)).status).toBe('Accepted');
     const certificateChain = signRequest(await requestedCsr(t), 'EVSE-T', { issuer: otherRoot });
     expect(await t.request('CertificateSigned', { certificateChain })).toEqual({ status: 'Accepted' });
-    await boots(t, 2);
+    await connections(t, 2);
     expect(t.clientCertificates).toEqual([serialOf(old.pem), serialOf(old.pem)]);
     await eventually(() => expect(events(t)).toContain('DiscardedRenewedClientCertificate'));
   });
@@ -263,13 +267,13 @@ describe('the security profile', () => {
     await install(t, root.pem);
     expect(await configure(t, 'SecurityProfile', '3')).toBe('Rejected'); // no certificate of its own
     expect(await configure(t, 'SecurityProfile', '2')).toBe('Accepted');
-    await boots(t, 2);
+    await connections(t, 2);
     expect(t.clientCertificates).toEqual([undefined]);
 
     const certificateChain = signRequest(await requestedCsr(t), 'EVSE-T', { issuer: root });
     expect(await t.request('CertificateSigned', { certificateChain })).toEqual({ status: 'Accepted' });
     expect(await configure(t, 'SecurityProfile', '3')).toBe('Accepted');
-    await boots(t, 3);
+    await connections(t, 3);
     expect(t.clientCertificates).toEqual([undefined, serialOf(certificateChain)]);
     expect(t.requests.map(r => r.headers.authorization !== undefined)).toEqual([true, true, false]);
 
@@ -277,7 +281,7 @@ describe('the security profile', () => {
     await configure(t, 'AllowSecurityProfileDowngrade', 'true');
     expect(await configure(t, 'SecurityProfile', '1')).toBe('Rejected');
     expect(await configure(t, 'SecurityProfile', '2')).toBe('Accepted');
-    await boots(t, 4);
+    await connections(t, 4);
     expect(await read(t, 'SecurityProfile')).toBe('2');
   });
 
@@ -285,7 +289,7 @@ describe('the security profile', () => {
     const t = await setup({ auth: { password: PASSWORD }, security: { csmsUrls: { 2: 'wss://localhost:1' } } });
     await install(t, root.pem);
     expect(await configure(t, 'SecurityProfile', '2')).toBe('Accepted');
-    await boots(t, 2);
+    await connections(t, 2);
     expect(await read(t, 'SecurityProfile')).toBe('1');
   });
 });

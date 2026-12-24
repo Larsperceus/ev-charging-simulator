@@ -345,6 +345,8 @@ async function runInNode(config: LoadTestConfig): Promise<LoadReport> {
       if (outage.cutOff !== cutOff) throw new Error('cut off');
       const stopped = await charger.stopConnector(connectorId);
       if (!stopped.ok) throw new Error('stopped before its time');
+      // The charger charges on without an id from the CSMS, but it is no good session
+      if ((started.transactionId ?? 0) < 0) throw new Error('StartTransaction failed');
       await wait(pause * 1_000 * (0.5 + Math.random()));
     });
   };

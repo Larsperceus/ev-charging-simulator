@@ -1,8 +1,8 @@
 import WebSocket from 'ws';
 import { logger } from './utils/logger.js';
-import { defaultConfiguration } from './ocppConfig.js';
+import { defaultConfiguration, MAX_STOP_SAMPLES } from './ocppConfig.js';
 import { validateCsCall } from './ocppSchemas.js';
-import { checkAnswer, checkErrorCode, checkRequest, isKnownRequest, type ProtocolViolation } from './ocppCompliance.js';
+import { checkAnswer, checkErrorCode, checkRequest, refuseRequest, isKnownRequest, type ProtocolViolation } from './ocppCompliance.js';
 import {
   BrandProfile,
   isActionAllowed,
@@ -14,6 +14,7 @@ import { trafficBus, type TrafficEvent } from './trafficBus.js';
 import { MessageLog, waitUntil, type WaitOptions } from './messageLog.js';
 import { ChargerSimulator, NORMAL_TEMPERATURE } from './simulation.js';
 import { Ev, type EvOptions } from './ev.js';
+import { download, REAL_TRANSFER_PROTOCOLS, upload } from './fileTransfer.js';
 import { LocalList, type SendLocalList } from './localList.js';
 import { SECURITY_ACTIONS, Security, securityConfiguration, type FailureStep, type SecurityOptions } from './security.js';
 import {
@@ -133,7 +134,7 @@ interface PowerModel {
 
 /** HTTP Basic Auth on the WebSocket (OCPP security profiles 1 and 2). */
 export type AuthOptions = {
-  password: string;
+  password: string | Buffer;
   /** Default: the identity of the charge point, as OCPP prescribes. */
   username?: string;
 };
@@ -244,7 +245,6 @@ type TransactionMessage = {
   /** Position in time, because messages in flight return to the queue when the connection drops. */
   sequence: number;
   /** Set on a StartTransaction whose transactionId is not known yet. */
-  localTransactionId?: number;
   onSent?: (result: OcppPayload) => void;
 };
 
@@ -255,11 +255,13 @@ const MAX_COMPOSITE_PERIODS = 1_000;
 
 const MEASURAND_KEYS = ['MeterValuesSampledData', 'MeterValuesAlignedData', 'StopTxnSampledData', 'StopTxnAlignedData'];
 const PHASE_ROTATION = /^(\d+)\.(NotApplicable|Unknown|RST|RTS|SRT|STR|TRS|TSR)$/;
+/** The longest message id that OCPP-J allows. */
+const MAX_MESSAGE_ID = 36;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const NUMERIC_KEYS = [
   'HeartbeatInterval', 'MeterValueSampleInterval', 'ClockAlignedDataInterval', 'ConnectionTimeOut', 'ResetRetries',
-  'TransactionMessageAttempts', 'TransactionMessageRetryInterval', 'WebSocketPingInterval',
+  'TransactionMessageAttempts', 'TransactionMessageRetryInterval', 'WebSocketPingInterval', 'MessageTimeout',
   'CertSigningWaitMinimum', 'CertSigningRepeatTimes', 'MaxEnergyOnInvalidId', 'MinimumStatusDuration', 'LightIntensity', 'BlinkRepeat',
 ];
 const BOOLEAN_KEYS = [
@@ -276,8 +278,14 @@ export type RequestOutcome = 'ok' | 'error' | 'timeout' | 'lost';
 type PendingRequest = {
   resolve: (payload: OcppPayload) => void;
   reject: (error: Error, outcome?: RequestOutcome) => void;
-  timeout: NodeJS.Timeout;
   action: string;
+};
+
+type WaitingCall = {
+  action: string;
+  payload: OcppPayload;
+  resolve: (payload: OcppPayload) => void;
+  reject: (error: Error) => void;
 };
 
 function errorText([, , code, description]: CallErrorFrame): string {
@@ -288,7 +296,14 @@ export class OcppClient {
   private readonly log: ReturnType<typeof logger.child>;
   private readonly logTraffic = (process.env.LOG_OCPP_TRAFFIC ?? '').toLowerCase() === 'true';
   private ws: WebSocket | null = null;
+  /** At most one, see sendCall(). */
   private readonly pending = new Map<string, PendingRequest>();
+  private transferFiles = false;
+  /** Unavailable until the new firmware is installed. */
+  private readonly heldConnectors = new Set<number>();
+  /** Requests of the CSMS that are not answered yet. */
+  private readonly openRequests = new Set<string>();
+  private readonly waitingCalls: WaitingCall[] = [];
 
   /** When set, a start waits for plugIn() for up to ConnectionTimeOut seconds. */
   public requirePlugIn = false;
@@ -316,13 +331,13 @@ export class OcppClient {
   private bootStatus: string | null = null;
   /** False during a power loss or reboot, when nothing can start. */
   private powered = true;
-  private readonly transactionQueue: TransactionMessage[] = [];
+  private transactionQueue: TransactionMessage[] = [];
   private nextSequence = 1;
   private flushing = false;
   private delivery: Promise<void> = Promise.resolve();
   private retryTimer: NodeJS.Timeout | null = null;
   /** Transactions started offline get a negative id until the CSMS assigns one; null if it never did. */
-  private readonly assignedTransactionIds = new Map<number, number | null>();
+  private readonly assignedTransactionIds = new Map<number, number>();
   private nextLocalTransactionId = -1;
   /** What the CSMS last said about each idTag, for starting without a connection. */
   private readonly authorizationCache = new Map<string, { accepted: boolean; expiry: number }>();
@@ -333,7 +348,7 @@ export class OcppClient {
   private readonly failures = new Map<FailureStep, number>();
   private readonly callOverrides = new Map<string, CallOverride>();
   private readonly statusTimers = new Map<number, NodeJS.Timeout>();
-  private readonly lastStatuses = new Map<number, string>();
+  private readonly lastStatuses = new Map<number, OcppPayload>();
   private readonly pauses = new Set<(elapsed: boolean) => void>();
   private cancelOffline: (() => void) | null = null;
   /** Holds the reservation for connector 0: any connector, as long as one stays free. */
@@ -357,6 +372,8 @@ export class OcppClient {
   /** Set while a fault affects the whole station; holds the connector states to return to. */
   private statesBeforeStationFault: Map<number, ConnectorState> | null = null;
   private stationInoperative = false;
+  /** Null until the CSMS accepted the charger since its last start. */
+  private acceptedBoot: string | null = null;
   private reportedStationStatus: ConnectorState | null = null;
   private pendingDiagnostics = 0;
   private lastMessageAt: number | null = null;
@@ -408,7 +425,12 @@ export class OcppClient {
         this.bootOpts = { ...this.bootOpts, firmwareVersion: version };
       },
       onVersionResolve: location => this.resolveFirmwareVersion(location),
+      download: async location => {
+        if (this.transferFiles) await this.withWarning('Firmware download', download(location));
+      },
+      onDone: () => this.releaseConnectors(),
       beforeInstall: async () => {
+        this.holdConnectors();
         while (this.isCharging()) if (!await this.pause(100)) return false;
         return true;
       },
@@ -455,7 +477,7 @@ export class OcppClient {
       password: () => this.auth?.password,
       config: key => this.getConfigurationValue(key) ?? '',
       setConfig: (key, value) => { this.configuration.get(key)!.value = value; },
-      call: (action, payload) => this.sendCall(action, payload, 8_000),
+      call: (action, payload) => this.sendCall(action, payload),
       pause: (ms, onStart) => this.pause(ms, onStart),
       reconnectSoon: () => this.reconnectSoon(),
       reboot: () => this.reboot(this.rebootDelayMs),
@@ -469,8 +491,43 @@ export class OcppClient {
         const { status, send } = this.planTrigger(payload);
         return { status, then: () => send?.().catch(() => undefined) };
       },
+      holdConnectors: () => this.holdConnectors(),
+      releaseConnectors: () => this.releaseConnectors(),
+      download: async location => (this.transferFiles ? this.withWarning('Firmware download', download(location)) : undefined),
+      upload: async (location, fileName, text) => {
+        if (this.transferFiles) await this.withWarning('Log upload', upload(location, fileName, text ?? this.messages.transcript()));
+      },
       warn: message => this.log.warn(message),
     }, options);
+  }
+
+  /** Really downloads firmware and uploads logs, over HTTP or HTTPS, to every address that the CSMS gives. */
+  public enableFileTransfer(): void {
+    this.transferFiles = true;
+    this.configuration.set('SupportedFileTransferProtocols', { readonly: true, value: REAL_TRANSFER_PROTOCOLS });
+  }
+
+  private async withWarning<T>(what: string, work: Promise<T>): Promise<T> {
+    try {
+      return await work;
+    } catch (error: unknown) {
+      this.log.warn(`${what} failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }
+
+  /** While new firmware waits for the last transaction, nobody can start another one. */
+  private holdConnectors(): void {
+    if (!this.isCharging()) return;
+    for (const c of this.connectors.values()) {
+      if (this.isOutOfOrder(c) || c.inoperativeWhenIdle) continue;
+      this.applyChangeAvailability({ connectorId: c.id, type: 'Inoperative' });
+      this.heldConnectors.add(c.id);
+    }
+  }
+
+  private releaseConnectors(): void {
+    for (const connectorId of [...this.heldConnectors]) this.applyChangeAvailability({ connectorId, type: 'Operative' });
   }
 
   public getSecurity(): Security {
@@ -698,6 +755,7 @@ export class OcppClient {
   public losePower(forMs = 0): Promise<void> {
     const states = this.connectorStates();
     this.powered = false;
+    this.acceptedBoot = null;
     this.security?.restarting(null);
     this.goOffline();
     this.cutOffTransactions('PowerLoss', states);
@@ -862,7 +920,7 @@ export class OcppClient {
 
   private async releaseCable(c: Connector): Promise<void> {
     c.cableLocked = false;
-    if (c.state === ConnectorState.Finishing && c.transactionId == null) await this.setConnectorStatus(c.id, this.restingState(c));
+    if (c.state === ConnectorState.Finishing && c.transactionId == null && this.restingState(c) !== c.state) await this.setConnectorStatus(c.id, this.restingState(c));
   }
 
   /** The charger's own clock, used for all transaction and meter timestamps. */
@@ -1100,7 +1158,6 @@ export class OcppClient {
       scheduleStart,
       chargingSchedule: {
         duration: Math.round((end - start) / 1000),
-        startSchedule: scheduleStart,
         chargingRateUnit,
         chargingSchedulePeriod: periods,
       },
@@ -1243,7 +1300,9 @@ export class OcppClient {
   private keepSample(c: Connector, key: 'StopTxnSampledData' | 'StopTxnAlignedData', context: string, at = this.now()): void {
     if (!c.stopSamples || this.parseMeasurands(this.getConfigurationValue(key) ?? '').length === 0) return;
     c.stopSamples.push(...this.meterValuesPayload(c, null, context, at, key).meterValue as OcppPayload[]);
-    if (c.stopSamples.length > MAX_QUEUED_MESSAGES) c.stopSamples.splice(1, 1); // the first one says where it began
+    // As the errata advise: thin out what is in between, and keep the begin and the end
+    const last = c.stopSamples.length - 1;
+    if (last >= MAX_STOP_SAMPLES) c.stopSamples = c.stopSamples.filter((_, i) => i === 0 || i === last || i % 2 === 0);
   }
 
   private transactionData(c: Connector): OcppPayload {
@@ -1372,13 +1431,13 @@ export class OcppClient {
   private async sendTransactionMessage(
     action: string,
     payload: OcppPayload,
-    options: Pick<TransactionMessage, 'localTransactionId' | 'onSent'> = {},
+    options: Pick<TransactionMessage, 'onSent'> = {},
   ): Promise<void> {
     const message: TransactionMessage = { action, payload, attempts: 0, sequence: this.nextSequence++, ...options };
     if (action === 'MeterValues' && this.connected && this.transactionQueue.length === 0) {
       // Nothing is waiting, so there is no order to keep
       try {
-        await this.sendCall(action, payload, 8000);
+        await this.sendCall(action, payload);
       } catch (e: unknown) {
         if (this.isShuttingDown || (this.connected && this.isGivenUp(message, e))) return;
         this.enqueue(message);
@@ -1429,32 +1488,25 @@ export class OcppClient {
     try {
       while (this.connected && this.transactionQueue.length > 0) {
         const message = this.transactionQueue[0];
-        const payload = this.withAssignedTransactionId(message.payload);
-        if (payload) {
-          try {
-            const result = await this.sendCall(message.action, payload, 8000);
-            message.onSent?.(result);
-          } catch (e: unknown) {
-            if (!this.connected) return; // sent again after the next boot
-            if (!this.isGivenUp(message, e)) return this.retryLater(message);
-            if (message.localTransactionId !== undefined) {
-              this.assignedTransactionIds.set(message.localTransactionId, null);
-            }
-          }
+        try {
+          const result = await this.sendCall(message.action, this.withAssignedTransactionId(message.payload));
+          message.onSent?.(result);
+        } catch (e: unknown) {
+          if (!this.connected) return; // sent again once back online
+          if (!this.isGivenUp(message, e)) return this.retryLater(message);
         }
-        this.transactionQueue.shift();
+        if (this.transactionQueue[0] === message) this.transactionQueue.shift();
       }
     } finally {
       this.flushing = false;
     }
   }
 
-  /** Undefined if the CSMS never accepted the start, so it cannot place the message either. */
-  private withAssignedTransactionId(payload: OcppPayload): OcppPayload | undefined {
+  /** The errata prescribe -1 when the CSMS never gave an id. */
+  private withAssignedTransactionId(payload: OcppPayload): OcppPayload {
     const id = payload.transactionId;
     if (typeof id !== 'number' || id >= 0) return payload;
-    const assigned = this.assignedTransactionIds.get(id);
-    return assigned == null ? undefined : { ...payload, transactionId: assigned };
+    return { ...payload, transactionId: this.assignedTransactionIds.get(id) ?? -1 };
   }
 
   private configuredNumber(key: string, minimum: number): number {
@@ -1537,7 +1589,7 @@ export class OcppClient {
       this.ws.close();
     }
     const { url: baseUrl, sendsPassword, tls } = this.security?.connection() ?? { url: this.csmsBaseUrl, sendsPassword: true, tls: this.tls };
-    const url = `${baseUrl.replace(/\/$/, '')}/${this.bootOpts.chargeBoxSerialNumber}`;
+    const url = `${baseUrl.replace(/\/$/, '')}/${encodeURIComponent(this.bootOpts.chargeBoxSerialNumber)}`;
     this.log.info(`🔗 Connecting to ${url} (${this.chargerId})`);
 
     const ws = new WebSocket(url, ['ocpp1.6'], {
@@ -1561,7 +1613,9 @@ export class OcppClient {
         this.isReconnecting = false;
         this.reconnectAttempts = 0;
         this.startPinging();
-        void this.boot(ws);
+        // OCPP-J: no BootNotification after losing only the connection, unless its contents changed
+        if (this.acceptedBoot === this.bootIdentity()) void this.goOnline(ws, false);
+        else void this.boot(ws);
       })
       .on('message', raw => {
         this.lastMessageAt = Date.now();
@@ -1612,16 +1666,34 @@ export class OcppClient {
   }
 
   private basicAuthHeader({ username, password }: AuthOptions): string {
-    const credentials = `${username ?? this.bootOpts.chargeBoxSerialNumber}:${password}`;
-    return `Basic ${Buffer.from(credentials).toString('base64')}`;
+    const user = Buffer.from(`${username ?? this.bootOpts.chargeBoxSerialNumber}:`);
+    return `Basic ${Buffer.concat([user, Buffer.from(password)]).toString('base64')}`;
+  }
+
+  /** Which charger the CSMS accepted. */
+  private bootIdentity(): string {
+    return JSON.stringify([this.csmsBaseUrl, this.bootOpts]);
+  }
+
+  private async goOnline(ws: WebSocket, booted: boolean): Promise<void> {
+    this.bootStatus = 'Accepted';
+    this.connected = true;
+    this.onConnection?.('accepted');
+    this.stationState = this.deriveStationState();
+    this.startHeartbeat();
+    await this.syncWithCsms(booted);
+    void this.security?.deliver();
+    if (this.ws === ws) this.settleConnect();
   }
 
   /** Sends BootNotification; the charger only counts as connected once the CSMS accepts it. */
   private async boot(ws: WebSocket): Promise<void> {
     let failure: string;
     let retryMs = this.heartbeatPeriod;
+    this.acceptedBoot = null;
 
     try {
+      const identity = this.bootIdentity();
       const result = await this.sendCall('BootNotification', { ...this.bootOpts });
       if (this.ws !== ws) return;
 
@@ -1630,19 +1702,13 @@ export class OcppClient {
 
       if (this.bootStatus === 'Accepted') {
         this.syncClock(result.currentTime);
-        this.connected = true;
-        this.onConnection?.('accepted');
-        this.stationState = this.deriveStationState();
+        this.acceptedBoot = identity;
         if (interval) {
           this.heartbeatPeriod = interval * 1000;
           this.configuration.get('HeartbeatInterval')!.value = String(interval);
           this.log.info(`💓 Heartbeat negotiated → ${interval}s`);
         }
-        this.startHeartbeat();
-        await this.syncAfterBoot();
-        void this.security?.deliver();
-        if (this.ws === ws) this.settleConnect();
-        return;
+        return await this.goOnline(ws, true);
       }
 
       if (interval) retryMs = interval * 1000;
@@ -1666,17 +1732,20 @@ export class OcppClient {
   }
 
   /** Tells the CSMS the real connector states and picks up transactions that outlived the connection. */
-  private async syncAfterBoot(): Promise<void> {
+  private async syncWithCsms(booted: boolean): Promise<void> {
     for (const c of this.connectors.values()) {
       if (c.transactionId != null) this.startMeterLoop(c);
     }
     this.scheduleAlignedValues();
     await this.deliverTransactionMessages();
     await this.applyChargingLimits();
-    this.reportedStationStatus = null;
-    await this.syncStationStatus();
-    for (const c of this.connectors.values()) {
-      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+    if (booted) this.lastStatuses.clear();
+    this.reportedStationStatus = this.getStationStatus();
+    for (const id of [0, ...this.connectors.keys()]) {
+      const payload = this.statusPayload(id, this.connectors.get(id)?.state ?? this.getStationStatus());
+      const last = this.lastStatuses.get(id);
+      const isKnown = last?.status === payload.status && last.errorCode === payload.errorCode;
+      if (!isKnown) await this.safeCall('StatusNotification', payload);
     }
   }
 
@@ -1808,13 +1877,8 @@ export class OcppClient {
   }
 
   private rejectAllPendingRequests(reason: string) {
-    if (this.pending.size === 0) return;
-
-    for (const [requestId, pendingRequest] of this.pending.entries()) {
-      clearTimeout(pendingRequest.timeout);
-      pendingRequest.reject(new Error(`${pendingRequest.action} aborted: ${reason}`));
-      this.pending.delete(requestId);
-    }
+    const waiting = this.waitingCalls.splice(0);
+    for (const call of [...this.pending.values(), ...waiting]) call.reject(new Error(`${call.action} aborted: ${reason}`));
   }
   /** Tries again up to ResetRetries times, and reports ResetFailure when that did not help. */
   private async reset(type: 'Hard' | 'Soft'): Promise<void> {
@@ -1859,6 +1923,7 @@ export class OcppClient {
 
     this.connected = false;
     this.powered = false;
+    this.acceptedBoot = null;
     this.security?.restarting(`${type} reset`);
     this.cutOffTransactions(reason, statesBeforeReboot);
 
@@ -1923,46 +1988,54 @@ export class OcppClient {
       ...(frame[0] === 4 ? { error: errorText(frame) } : {}),
     });
   }
-  private sendCall(action: string, payload: OcppPayload, timeoutMs = 15000): Promise<OcppPayload> {
+  /** OCPP-J allows one request at a time, so this one waits until the earlier ones are answered or timed out. */
+  private sendCall(action: string, payload: OcppPayload): Promise<OcppPayload> {
     return new Promise((resolve, reject) => {
-      const uniqueId = this.newId();
-      const frame: CallFrame = [2, uniqueId, action, payload];
-      const sentAt = performance.now();
-      const done = (outcome: RequestOutcome) => this.onRequestDone?.({ action, ms: performance.now() - sentAt, outcome });
-      const t = setTimeout(() => {
-        if (this.pending.has(uniqueId)) {
-          this.pending.delete(uniqueId);
-          done('timeout');
-          reject(new Error(`${action} timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs);
-
-      this.pending.set(uniqueId, {
-        action,
-        timeout: t,
-        resolve: (result: OcppPayload) => {
-          clearTimeout(t);
-          done('ok');
-          resolve(result);
-        },
-        reject: (error: Error, outcome: RequestOutcome = 'lost') => {
-          clearTimeout(t);
-          done(outcome);
-          reject(error);
-        }
-      });
-
-      try {
-        this.rawSend(frame, action);
-      } catch (err: unknown) {
-        // If rawSend fails synchronously (WS not open), reject the pending request and the promise
-        clearTimeout(t);
-        this.pending.delete(uniqueId);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+      this.waitingCalls.push({ action, payload, resolve, reject });
+      this.sendNextCall();
     });
   }
+  private sendNextCall(): void {
+    while (this.pending.size === 0) {
+      const call = this.waitingCalls.shift();
+      if (!call) return;
+      const { action, payload } = call;
+      const uniqueId = this.newId();
+      const timeoutMs = this.configuredNumber('MessageTimeout', 1) * 1000;
+      const sentAt = performance.now();
+      const finish = (outcome: RequestOutcome) => {
+        clearTimeout(timeout);
+        this.pending.delete(uniqueId);
+        this.onRequestDone?.({ action, ms: performance.now() - sentAt, outcome });
+      };
+      const timeout = setTimeout(() => {
+        finish('timeout');
+        call.reject(new Error(`${action} timed out after ${timeoutMs}ms`));
+        this.sendNextCall();
+      }, Math.min(timeoutMs, MAX_TIMER_MS));
+
+      try {
+        this.rawSend([2, uniqueId, action, payload], action);
+      } catch (err: unknown) {
+        clearTimeout(timeout);
+        call.reject(err instanceof Error ? err : new Error(String(err)));
+        continue;
+      }
+      this.pending.set(uniqueId, {
+        action,
+        resolve: (result: OcppPayload) => {
+          finish('ok');
+          call.resolve(result);
+        },
+        reject: (error: Error, outcome: RequestOutcome = 'lost') => {
+          finish(outcome);
+          call.reject(error);
+        }
+      });
+    }
+  }
   private sendCallResult(uniqueId: string, payload: OcppPayload, label: string) {
+    this.openRequests.delete(uniqueId);
     try {
       const frame: CallResultFrame = [3, uniqueId, payload];
       this.rawSend(frame, label);
@@ -1971,6 +2044,7 @@ export class OcppClient {
     }
   }
   private sendCallError(uniqueId: string, errorCode: string, errorDescription: string, errorDetails: OcppPayload = {}) {
+    this.openRequests.delete(uniqueId);
     try {
       const frame: CallErrorFrame = [4, uniqueId, errorCode, errorDescription, errorDetails];
       this.rawSend(frame, `${errorCode}.CALLERROR`);
@@ -1996,11 +2070,6 @@ export class OcppClient {
 
   private isValidFrame(raw: unknown): raw is OcppFrame {
     return Array.isArray(raw) && raw.length >= 3 && typeof raw[0] === 'number';
-  }
-  private validateCallPayload(action: string, payload: unknown): string | null {
-    const result = validateCsCall(action, payload);
-    if (result.valid) return null;
-    return result.message ?? 'Invalid payload';
   }
   private statusPayload(connectorId: number, status: ConnectorState, errorCode?: ChargePointErrorCode) {
     const connectorError = connectorId === 0
@@ -2046,12 +2115,12 @@ export class OcppClient {
     // CALLRESULT
     if (type === 3) {
       const uniqueId: string = msg[1];
-      const payload: OcppPayload = msg[2];
+      const payload: OcppPayload = msg[2] ?? {}; // OCPP-J allows null for a payload without fields
       const pending = this.pending.get(uniqueId);
       if (pending) {
         this.recordViolations('answer', pending.action, checkAnswer(pending.action, payload), payload);
         pending.resolve(payload);
-        this.pending.delete(uniqueId);
+        this.sendNextCall();
       } else {
         this.log.warn(`⚠️ Unsolicited CALLRESULT id=${uniqueId}`);
       }
@@ -2067,7 +2136,7 @@ export class OcppClient {
       if (pending) {
         this.recordViolations('answer', pending.action, checkErrorCode(errorCode), msg);
         pending.reject(new Error(`${pending.action} failed: ${errorCode} ${errorDescription}`), 'error');
-        this.pending.delete(uniqueId);
+        this.sendNextCall();
       } else {
         this.log.warn(`⚠️ Unsolicited CALLERROR id=${uniqueId}: ${errorCode}`);
       }
@@ -2076,9 +2145,8 @@ export class OcppClient {
 
     // Only handle CALL
     if (type !== 2) return;
-    const uniqueId = msg[1];
-    const action = msg[2];
-    const payload: OcppPayload = (msg as CallFrame)[3];
+    const [, uniqueId, action] = msg as CallFrame;
+    const payload: OcppPayload = (msg as CallFrame)[3] === null ? {} : (msg as CallFrame)[3];
 
     if (typeof uniqueId !== 'string' || typeof action !== 'string') {
       if (typeof uniqueId === 'string') {
@@ -2088,6 +2156,27 @@ export class OcppClient {
       return;
     }
 
+    const isDouble = this.openRequests.has(uniqueId);
+    if (isDouble || uniqueId.length > MAX_MESSAGE_ID) {
+      const problem = isDouble ? 'an earlier request with this message id is not answered yet' : `the message id is longer than ${MAX_MESSAGE_ID} characters`;
+      this.sendCallError(uniqueId, isDouble ? 'GenericError' : 'FormationViolation', problem);
+      this.recordViolations('message', action, [problem], msg);
+      return;
+    }
+
+    this.openRequests.add(uniqueId);
+    try {
+      await this.handleRequest(uniqueId, action, payload);
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.log.error(`${action} failed: ${reason}`);
+      if (this.openRequests.has(uniqueId)) this.sendCallError(uniqueId, 'InternalError', reason);
+    } finally {
+      this.openRequests.delete(uniqueId);
+    }
+  }
+
+  private async handleRequest(uniqueId: string, action: string, payload: OcppPayload): Promise<void> {
     this.recordViolations('request', action, checkRequest(action, payload), payload);
 
     const override = this.callOverrides.get(action);
@@ -2097,9 +2186,9 @@ export class OcppClient {
     if (this.bootStatus === 'Rejected') return;
 
     if (this.security && SECURITY_ACTIONS.includes(action)) {
-      const problem = checkRequest(action, payload).find(text => !/is not part of OCPP 1\.6$|^requestedMessage must be one of/.test(text));
-      if (problem) {
-        this.sendCallError(uniqueId, 'FormationViolation', problem);
+      const refusal = refuseRequest(action, payload);
+      if (refusal) {
+        this.sendCallError(uniqueId, refusal.code, refusal.message);
         return;
       }
       const { then, ...answer } = this.security.handle(action, payload);
@@ -2113,15 +2202,15 @@ export class OcppClient {
       return;
     }
 
-    // With the extension, firmware must be signed
-    if (!isActionAllowed(this.brandProfile, action) || (this.security && action === 'UpdateFirmware')) {
+    // Without the extension its messages are not supported; with it, firmware must be signed
+    if (SECURITY_ACTIONS.includes(action) || !isActionAllowed(this.brandProfile, action) || (this.security && action === 'UpdateFirmware')) {
       this.sendCallError(uniqueId, 'NotSupported', `Action not supported: ${action}`);
       return;
     }
 
-    const validationError = this.validateCallPayload(action, payload);
-    if (validationError) {
-      this.sendCallError(uniqueId, 'FormationViolation', validationError);
+    const refusal = validateCsCall(action, payload);
+    if (!refusal.valid) {
+      this.sendCallError(uniqueId, refusal.code, refusal.message);
       return;
     }
 
@@ -2190,10 +2279,15 @@ export class OcppClient {
         this.handleCancelReservation(uniqueId, payload as { reservationId: number });
         break;
 
-      case 'SetChargingProfile':
-        this.sendCallResult(uniqueId, this.applySetChargingProfile(
-          payload as { connectorId: number; csChargingProfiles: ChargingProfile }), 'SetChargingProfile.CALLRESULT');
+      case 'SetChargingProfile': {
+        const request = payload as { connectorId: number; csChargingProfiles: ChargingProfile };
+        if (request.connectorId !== 0 && !this.connectors.has(request.connectorId)) {
+          this.sendCallError(uniqueId, 'PropertyConstraintViolation', `There is no connector ${request.connectorId}`);
+        } else {
+          this.sendCallResult(uniqueId, this.applySetChargingProfile(request), 'SetChargingProfile.CALLRESULT');
+        }
         break;
+      }
 
       case 'ClearChargingProfile':
         this.sendCallResult(uniqueId, this.applyClearChargingProfile(payload), 'ClearChargingProfile.CALLRESULT');
@@ -2428,30 +2522,31 @@ export class OcppClient {
 
   /** Returns null if the start has to wait for the CSMS; the transaction then runs under a local id. */
   private async requestStart(c: Connector, idTag: string, payload: OcppPayload): Promise<OcppPayload | null> {
-    if (this.connected && this.transactionQueue.length === 0) {
-      try {
-        const result = await this.sendCall('StartTransaction', payload);
-        this.rememberIdTag(idTag, result.idTagInfo as OcppPayload | undefined);
-        return result;
-      } catch (err: unknown) {
-        // Without an answer the CSMS may or may not know the transaction, so a real charger sends it again
-        if (this.connected || !this.canStartOffline(idTag)) throw err;
-      }
-    }
-
     const localTransactionId = this.nextLocalTransactionId--;
-    c.transactionId = localTransactionId;
-    void this.sendTransactionMessage('StartTransaction', payload, {
-      localTransactionId,
+    const isBlocked = !this.connected || this.retryTimer !== null;
+    let answer: OcppPayload | null = null;
+    let answered = () => {};
+    const answering = new Promise<void>(resolve => { answered = resolve; });
+    const attempt = this.sendTransactionMessage('StartTransaction', payload, {
       onSent: result => {
+        answer = result;
+        answered();
         const assigned = typeof result.transactionId === 'number' ? result.transactionId : null;
-        this.assignedTransactionIds.set(localTransactionId, assigned);
+        if (assigned !== null) this.assignedTransactionIds.set(localTransactionId, assigned);
         this.rememberIdTag(idTag, result.idTagInfo as OcppPayload | undefined);
         if (assigned === null || c.transactionId !== localTransactionId) return;
         c.transactionId = assigned;
         void this.endIfDeauthorized(c, result);
       },
     });
+    if (!isBlocked) await Promise.race([answering, attempt]);
+    if (answer) return answer;
+    if (!this.powered || this.isShuttingDown) {
+      this.transactionQueue = this.transactionQueue.filter(message => message.payload !== payload);
+      throw new Error('StartTransaction aborted: the charger went down');
+    }
+    // OCPP 1.6: the transaction has begun, whether the CSMS can process the message or not
+    c.transactionId = localTransactionId;
     return null;
   }
 
@@ -2575,12 +2670,12 @@ export class OcppClient {
         return { status: 'Accepted', send: () => this.sendHeartbeat() };
 
       case 'BootNotification':
+        if (this.connected) return { status: 'Rejected' }; // already accepted; the errata advise against a second one
         return {
           status: 'Accepted',
           send: async () => {
-            if (this.connected || !this.ws) return this.sendBootNotification();
             this.clearBootTimer(); // asked to try again before its time
-            return this.boot(this.ws);
+            if (this.ws) await this.boot(this.ws);
           },
         };
 
@@ -2673,7 +2768,6 @@ export class OcppClient {
   /** Without a connection the EV keeps charging, so the meters keep running. */
   private stopConnectionTimers() {
     for (const timer of this.statusTimers.values()) clearTimeout(timer);
-    this.lastStatuses.clear(); // reported again after the next boot
     this.clearBootTimer();
     if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
@@ -2700,27 +2794,38 @@ export class OcppClient {
   /** With a MinimumStatusDuration, a status is only sent once it lasted that long. */
   private isStatusDue(payload: OcppPayload): boolean {
     const id = payload.connectorId as number;
-    const summary = JSON.stringify([payload.status, payload.errorCode, payload.info]);
     const seconds = this.configuredNumber('MinimumStatusDuration', 0);
     clearTimeout(this.statusTimers.get(id));
     if (seconds === 0) {
-      this.lastStatuses.set(id, summary);
+      this.lastStatuses.set(id, payload);
       return true;
     }
     this.statusTimers.set(id, setTimeout(() => {
-      if (!this.connected || this.lastStatuses.get(id) === summary) return;
-      this.lastStatuses.set(id, summary);
-      this.sendCall('StatusNotification', payload, 8000).catch(e => this.log.warn(`StatusNotification failed: ${e.message}`));
+      const last = this.lastStatuses.get(id);
+      const isKnown = last !== undefined && (['status', 'errorCode', 'info'] as const).every(field => last[field] === payload[field]);
+      if (!this.connected || isKnown) return;
+      this.lastStatuses.set(id, payload);
+      this.sendCall('StatusNotification', payload).catch(e => this.statusFailed(id, e));
     }, Math.min(seconds * 1000, MAX_TIMER_MS)));
     return false;
   }
 
   /** For what the charger sends by itself, which OCPP only allows once the CSMS has accepted it. */
-  private async safeCall(action: string, payload: OcppPayload, timeoutMs = 8000) {
+  private async safeCall(action: string, payload: OcppPayload) {
     if (!this.connected) return;
     if (action === 'StatusNotification' && !this.isStatusDue(payload)) return;
-    try { await this.sendCall(action, payload, timeoutMs); }
-    catch (e: unknown) { this.log.warn(`${action} soft-failed: ${e instanceof Error ? e.message : String(e)}`); }
+    try {
+      await this.sendCall(action, payload);
+    } catch (e: unknown) {
+      if (action === 'StatusNotification') this.statusFailed(payload.connectorId as number, e);
+      else this.log.warn(`${action} soft-failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** The CSMS may not know this status, so it has to be sent again after a reconnect. */
+  private statusFailed(connectorId: number, error: unknown): void {
+    this.lastStatuses.delete(connectorId);
+    this.log.warn(`StatusNotification failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   /* ===========================
@@ -2935,6 +3040,8 @@ export class OcppClient {
     }
 
     this.forgetTransaction(c);
+    // OCPP 1.6: after a refused card the cable stays until that card, or one of the same group, is presented
+    if (reason === 'DeAuthorized' && c.ev) c.cableLocked = true;
     if (!becomesFaulted) {
       c.state = this.takeIdleState(c);
       this.stationState = this.deriveStationState();
@@ -2978,7 +3085,7 @@ export class OcppClient {
   }
 
   public async sendHeartbeat() {
-    const result = await this.sendCall('Heartbeat', {}, 8000);
+    const result = await this.sendCall('Heartbeat', {});
     this.syncClock(result.currentTime);
     return result;
   }
@@ -3177,8 +3284,9 @@ export class OcppClient {
     }
 
     if (key === 'AuthorizationKey') {
-      if (value.length < 16 || value.length > 40) return { status: 'Rejected' as const };
-      this.auth = { ...this.auth, password: value };
+      // The password itself is 16 to 20 bytes, of which this is the hexadecimal form
+      if (!/^([\da-f]{2}){16,20}$/i.test(value)) return { status: 'Rejected' as const };
+      this.auth = { ...this.auth, password: Buffer.from(value, 'hex') };
       this.security?.record('ReconfigurationOfSecurityParameters', 'AuthorizationKey');
       this.reconnectSoon(); // the new password is used from the next connection on
       return { status: 'Accepted' as const };
@@ -3223,6 +3331,7 @@ export class OcppClient {
       return { status: 'Rejected' as const };
     }
 
+    for (const c of targets) this.heldConnectors.delete(c.id);
     if (payload.connectorId === 0) this.stationInoperative = inoperative;
     if (payload.connectorId === 0 && inoperative) this.clearReservation(this.anyConnector);
     let scheduled = false;
@@ -3337,14 +3446,14 @@ export class OcppClient {
     version?: string;
   }) {
     if (!payload?.location || !payload?.retrieveDate) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Missing location or retrieveDate' };
+      return { status: 'Rejected' as const, error: 'ProtocolError', message: 'Missing location or retrieveDate' };
     }
 
     let firmwareUrl: URL;
     try {
       firmwareUrl = new URL(payload.location);
     } catch {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Invalid location URL' };
+      return { status: 'Rejected' as const, error: 'PropertyConstraintViolation', message: 'Invalid location URL' };
     }
 
     if (!['http:', 'https:', 'ftp:', 'ftps:'].includes(firmwareUrl.protocol)) {
@@ -3368,7 +3477,7 @@ export class OcppClient {
 
     const retrieveDate = new Date(payload.retrieveDate);
     if (Number.isNaN(retrieveDate.getTime())) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Invalid retrieveDate' };
+      return { status: 'Rejected' as const, error: 'PropertyConstraintViolation', message: 'Invalid retrieveDate' };
     }
 
     const targetVersion =
@@ -3404,22 +3513,22 @@ export class OcppClient {
 
   public applyGetDiagnostics(payload: { location?: string; retries?: number; retryInterval?: number; startTime?: string; stopTime?: string }) {
     if (!payload?.location) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Missing location' };
+      return { status: 'Rejected' as const, error: 'ProtocolError', message: 'Missing location' };
     }
 
     try {
       new URL(payload.location);
     } catch {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Invalid location URL' };
+      return { status: 'Rejected' as const, error: 'PropertyConstraintViolation', message: 'Invalid location URL' };
     }
 
     const fileName = `diagnostics-${this.chargerId}-${Date.now()}.log`;
 
-    void this.uploadDiagnostics(payload.retries ?? 0, (payload.retryInterval ?? 0) * 1000);
+    void this.uploadDiagnostics(payload.location, fileName, payload.retries ?? 0, (payload.retryInterval ?? 0) * 1000);
     return { status: 'Accepted' as const, fileName };
   }
 
-  private async uploadDiagnostics(retries: number, retryIntervalMs: number): Promise<void> {
+  private async uploadDiagnostics(location: string, fileName: string, retries: number, retryIntervalMs: number): Promise<void> {
     const report = (status: 'Uploading' | 'Uploaded' | 'UploadFailed') => this.diagnosticsStatusNotification(status)
       .catch(e => this.log.warn(`DiagnosticsStatusNotification failed: ${e.message}`));
     this.pendingDiagnostics += 1;
@@ -3427,8 +3536,11 @@ export class OcppClient {
       await this.pause(0); // answer first
       for (let attempt = 0; ; attempt += 1) {
         void report('Uploading');
-        const fails = this.takeFailure('logUpload');
+        let fails = this.takeFailure('logUpload');
         if (!await this.pause(250)) return;
+        if (!fails && this.transferFiles) {
+          await this.withWarning('Diagnostics upload', upload(location, fileName, this.messages.transcript())).catch(() => { fails = true; });
+        }
         if (!fails || attempt >= retries) return void report(fails ? 'UploadFailed' : 'Uploaded');
         if (!await this.pause(retryIntervalMs)) return;
       }
@@ -3440,11 +3552,11 @@ export class OcppClient {
   public applyReserveNow(payload: { connectorId?: number; expiryDate?: string; idTag?: string; reservationId?: number; parentIdTag?: string }) {
     const { connectorId, expiryDate, idTag, reservationId, parentIdTag } = payload ?? {};
     if (connectorId === undefined || !idTag || !expiryDate || reservationId === undefined) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Missing required fields' };
+      return { status: 'Rejected' as const, error: 'ProtocolError', message: 'Missing required fields' };
     }
     const expiry = Date.parse(expiryDate);
     if (Number.isNaN(expiry)) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Invalid expiryDate' };
+      return { status: 'Rejected' as const, error: 'PropertyConstraintViolation', message: 'Invalid expiryDate' };
     }
 
     if (connectorId === 0) return this.reserveAnyConnector(reservationId, idTag, parentIdTag, expiry);
@@ -3497,7 +3609,7 @@ export class OcppClient {
 
   public applyCancelReservation(payload: { reservationId?: number }) {
     if (payload?.reservationId === undefined) {
-      return { status: 'Rejected' as const, error: 'FormationViolation', message: 'Missing reservationId' };
+      return { status: 'Rejected' as const, error: 'ProtocolError', message: 'Missing reservationId' };
     }
     const connector = this.reservable().find(c => c.reservationId === payload.reservationId);
     if (connector) this.endReservation(connector);

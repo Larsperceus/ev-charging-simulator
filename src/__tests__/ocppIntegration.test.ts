@@ -132,7 +132,7 @@ describe('OCPP integration', () => {
 
     wsClient.send(JSON.stringify([2, 'bad-1', 'RemoteStartTransaction', { connectorId: 1 }]));
     const badResult = await waitFor(() => received.find(msg => msg[0] === 4 && msg[1] === 'bad-1'), 10000, 50, 'BadRemoteStart', snapshot);
-    expect(badResult[2]).toBe('FormationViolation');
+    expect(badResult[2]).toBe('ProtocolError');
 
     const dataTransferRes = await client.dataTransfer('VendorX', 'MSG1', 'hello');
     expect(dataTransferRes.status).toBe('Accepted');
@@ -219,7 +219,7 @@ describe('OCPP integration', () => {
     server.close();
   });
 
-  it('recovers from network loss and reboots session', async () => {
+  it('recovers from network loss without a second boot', async () => {
     let bootCount = 0;
 
     const server = new WebSocketServer({ port: 0 });
@@ -275,7 +275,8 @@ describe('OCPP integration', () => {
     const server2 = new WebSocketServer({ port });
     wireServer(server2);
 
-    await waitFor(() => (bootCount === 2 ? bootCount : undefined), 8000);
+    await waitFor(() => (server2.clients.size === 1 && client.isConnected() ? true : undefined), 8000);
+    expect(bootCount).toBe(1);
 
     client.disconnectWs();
     server2.close();

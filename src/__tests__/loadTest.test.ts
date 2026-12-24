@@ -94,9 +94,9 @@ describe('loadTest', () => {
     });
     expect(report).toMatchObject({ passed: true, exceeded: [], errors: [], sessions: { failed: 0 } });
     expect(report.events).toMatchObject([{ type, at: '500ms', recovery: { count: 4, failed: 0 } }]);
-    expect(report.events[0].recovery.p50).toBeGreaterThan(50);
+    if (type !== 'networkLoss') expect(report.events[0].recovery.p50).toBeGreaterThan(50);
     expect(report.events[0].recovery.max).toBeLessThan(290); // without the time they were away
-    expect(of('BootNotification')).toHaveLength(14);
+    expect(of('BootNotification')).toHaveLength(type === 'networkLoss' ? 10 : 14);
     // Cut off sessions start again; without that, charging goes on
     expect(of('StartTransaction')).toHaveLength(type === 'networkLoss' ? 10 : 14);
     expect(of('StopTransaction')).toHaveLength(of('StartTransaction').length);
@@ -105,14 +105,14 @@ describe('loadTest', () => {
   });
 
   it('fails when chargers do not come back, or not fast enough', async () => {
-    let boots = 0;
-    const { url } = await csms({ delayMs: { BootNotification: 100 }, refuse: () => (boots += 1) === 4 });
+    let connections = 0;
+    const { url } = await csms({ delayMs: { BootNotification: 100 }, refuse: () => (connections += 1) === 5 });
     const report = await loadTest({
       ...quick, chargers: 2, csmsUrl: url, duration: '2s', thresholds: { recovery: 20 },
-      events: [{ at: '1s', type: 'powerLoss', for: '100ms' }, { at: '300ms', type: 'networkLoss', for: '50ms', share: 0.5 }],
+      events: [{ at: '1s', type: 'powerLoss', for: '100ms' }, { at: '300ms', type: 'reboot', for: '50ms', share: 0.5 }],
     });
     expect(report.events.map(e => [e.at, e.recovery.failed])).toEqual([['300ms', 0], ['1s', 1]]);
-    expect(report.exceeded[0]).toMatch(/^recovery from the networkLoss at 300ms took .* ms, the limit is 20 ms$/);
+    expect(report.exceeded[0]).toMatch(/^recovery from the reboot at 300ms took .* ms, the limit is 20 ms$/);
     expect(report.exceeded[1]).toBe('1 of 2 chargers did not come back after the powerLoss at 1s');
     expect(report.errors.some(e => e.problem.startsWith('connect again: '))).toBe(true);
   });

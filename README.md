@@ -391,9 +391,17 @@ In Playwright, `withChargers(base, chargers, { strict: true })` does this after 
 
 ### What is supported
 
-All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification. Different from a real charger:
+All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification, with the corrections of the errata (OCPP 1.6 v4.0 and OCPP-J 1.6). Some rules that are easy to overlook in a test:
 
-- Firmware is not downloaded and diagnostics are not uploaded; only the messages about it are sent.
+- The charger sends one request at a time. If the CSMS does not answer, the next one waits for `MessageTimeout` (15 seconds).
+- After losing only the connection it does not send `BootNotification` again, and reports only the statuses that changed. After a restart or power loss it boots.
+- If the CSMS cannot process `StartTransaction`, charging goes on and the message is sent again. After the last attempt, messages about that transaction have `transactionId` -1.
+- `TriggerMessage` for a `BootNotification` is rejected once the charger is accepted.
+- After a refused card the cable stays locked until `stopConnector()` with that card or one of its group, or `UnlockConnector`. This only plays a role with `plugIn()`.
+
+Different from a real charger:
+
+- Firmware is not downloaded and diagnostics and logs are not uploaded; only the messages about it are sent. With `transferFiles: true` the charger really does so, over HTTP and HTTPS (`GET` and `PUT`) but not FTP. It then opens every address that the CSMS gives, so only turn it on for a CSMS you trust.
 - `Unavailable`, the local list and changed settings survive a simulated reboot, but not a restart of the Node.js process.
 - `LightIntensity` and `BlinkRepeat` can be set, but there is no light.
 - The native engine of the load test only starts, meters and stops transactions, and refuses requests of the CSMS.
@@ -441,7 +449,7 @@ new Charger({
 
 - `auth` sends HTTP Basic Auth (OCPP security profiles 1 and 2). If the CSMS refuses it, `connect()` rejects with the HTTP status.
 - Add `cert` and `key` to `tls` for a client certificate (security profile 3).
-- When the CSMS changes `AuthorizationKey` (16 to 40 characters), the charger reconnects with the new password. The key cannot be read back, but it is visible in `messages()` and the traffic log.
+- When the CSMS changes `AuthorizationKey`, the charger reconnects with the new password. The value is hexadecimal, 32 to 40 characters for a password of 16 to 20 bytes; anything else is rejected. The key cannot be read back, but it is visible in `messages()` and the traffic log.
 - The standalone server uses `auth` from `evse-config.json`, or else the environment variable `CSMS_PASSWORD` for all chargers. Set `NODE_EXTRA_CA_CERTS` for a private CA.
 
 ### Security extension
@@ -483,7 +491,7 @@ charger.securityEvent('TamperDetectionActivated', 'front door');
 charger.getSecurityLog();                              // also the events that OCPP does not send, such as InvalidMessages
 ```
 
-**Signed firmware and logs.** `SignedUpdateFirmware` and `GetLog` go through all their statuses, with the times, retries and cancelling of the request. Nothing is really downloaded or uploaded, so the signature itself is not checked, but the signing certificate is. Let a step fail with `charger.simulate.failNext('firmwareSignature')`.
+**Signed firmware and logs.** `SignedUpdateFirmware` and `GetLog` go through all their statuses, with the times, retries and cancelling of the request. The signing certificate is always checked. The signature itself is only checked with `transferFiles: true`, because otherwise nothing is really downloaded. Let a step fail with `charger.simulate.failNext('firmwareSignature')`.
 
 To let the charger give an answer it would not give by itself, such as `RevokedCertificate`, use [`onCall()`](#misbehaving-chargers).
 
@@ -579,7 +587,7 @@ await outage;
 ```
 
 - An offline start needs an idTag that was accepted before or is on the [local list](#local-authorization-list) (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
-- A transaction started offline has a negative id until the CSMS assigns the real one.
+- A transaction started offline, or whose start the CSMS could not process, has a negative id until the CSMS assigns the real one.
 - If the CSMS answers `StopTransaction` with an error or not at all, it is sent again according to `TransactionMessageAttempts` and `TransactionMessageRetryInterval`. New transaction messages wait until then.
 - The queue lives in memory, so it is lost when the process ends.
 
@@ -744,7 +752,7 @@ A CSMS is often fine until thousands of chargers come back at once. `events` tak
 | `for` | `5s` | How long they are away |
 | `spread` | | Lets them come back spread over this time. Without it they all come back at once |
 
-The report has a line per event with the time from connecting until the CSMS accepted the `BootNotification`. Requests and sessions that the event itself cut off do not count as errors, but a charger that does not come back does. `thresholds.recovery` is the time in milliseconds in which every charger has to be back.
+The report has a line per event with the time from connecting until the charger is back in use: after a `networkLoss` that is the connection, otherwise the accepted `BootNotification`. Requests and sessions that the event itself cut off do not count as errors, but a charger that does not come back does. `thresholds.recovery` is the time in milliseconds in which every charger has to be back.
 
 The CSMS notices the outage at once, because the connection is closed. It does not see a connection that stays open without an answer, as can happen with a real power loss.
 

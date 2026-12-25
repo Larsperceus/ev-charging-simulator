@@ -246,3 +246,42 @@ describe('evse-config.json', () => {
     expect(chargers[0].getState()).toBe('Faulted');
   });
 });
+describe('config files with includes and lists', () => {
+  const write = (name: string, content: unknown) => writeFile(resolve(name), JSON.stringify(content), 'utf8');
+
+  it('reads a plain list with all settings of a charger', async () => {
+    await write('list.json', ['EV-1', { evseId: ' EV-2 ', name: ' garage ', requirePlugIn: true, fixedCable: true, auth: { password: 'p' }, meter: { startWh: 5 } }, { evseId: '' }]);
+    const { entries, source } = await loadEvseConfig('list.json');
+    expect(source).toBe('detailed');
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({ evseId: 'EV-2', name: 'garage', requirePlugIn: true, fixedCable: true, auth: { password: 'p' }, meter: { startWh: 5 } });
+  });
+
+  it('adds the chargers of included files, and skips files that are missing or broken', async () => {
+    await write('more.json', { evses: [{ evseId: 'EV-2', locationId: 'L2' }], locations: { L2: { name: 'Two' } } });
+    await writeFile(resolve('broken.json'), '{', 'utf8');
+    await write('main.json', { evses: [{ evseId: 'EV-1', locationId: 'L1' }], locations: { L1: { name: 'One' } }, includes: ['more.json', 'missing.json', 'broken.json', ''] });
+    const { entries } = await loadEvseConfig('main.json');
+    expect(entries.map(e => [e.evseId, e.location?.name])).toEqual([['EV-1', 'One'], ['EV-2', 'Two']]);
+
+    await write('ids.json', { evseIds: ['B'] });
+    await write('main.json', { evseIds: ['A'], includes: ['ids.json'] });
+    expect((await loadEvseConfig('main.json')).entries.map(e => e.evseId)).toEqual(['A', 'B']);
+    await write('main.json', { includes: ['ids.json', 'more.json'] });
+    expect((await loadEvseConfig('main.json')).entries.map(e => e.evseId)).toEqual(['EV-2']);
+  });
+
+  it('merges environments, companies and locations that a file does not have yet', async () => {
+    const at = (env: string, company: string, location: string, evseId: string) =>
+      ({ envs: { [env]: { companies: { [company]: { name: `Company ${evseId}`, locations: { [location]: { evses: [{ evseId, name: 'n', auth: { password: 'p' }, meter: { startWh: 1 }, requirePlugIn: true, fixedCable: true }, { evseId: ' ' }] } } } } } } });
+    await write('b.json', at('E1', 'C1', 'L2', 'B'));
+    await write('c.json', at('E1', 'C2', 'L1', 'C'));
+    await write('d.json', at('E2', 'C1', 'L1', 'D'));
+    await write('main.json', { ...at('E1', 'C1', 'L1', 'A'), includes: ['b.json', 'c.json', 'd.json'] });
+    const { entries } = await loadEvseConfig('main.json');
+    expect(entries.map(e => [e.evseId, e.environment?.id, e.company?.id, e.location?.id])).toEqual([
+      ['A', 'E1', 'C1', 'L1'], ['B', 'E1', 'C1', 'L2'], ['C', 'E1', 'C2', 'L1'], ['D', 'E2', 'C1', 'L1'],
+    ]);
+    expect(entries[0]).toMatchObject({ name: 'n', auth: { password: 'p' }, meter: { startWh: 1 }, requirePlugIn: true, fixedCable: true, company: { name: 'Company B' } });
+  });
+});

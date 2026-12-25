@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 
 let app: any;
@@ -304,5 +304,97 @@ describe('ACE compatibility API', () => {
       .post('/api/login')
       .send({ username: 'admin', password: 'NewestPass789' })
       .expect(200);
+  });
+});
+describe('ACE whitelist', () => {
+  const tags = async (query = '') => (await request(app).get(`/api/whitelist${query}`).expect(200)).body.whitelist.map((entry: any) => entry?.tag ?? null);
+
+  it('adds, changes, removes and clears cards', async () => {
+    await request(app).post('/api/whitelist').send({ clear: true }).expect(200);
+    expect(await tags()).toEqual([null]); // a page ends with null, like the charger does it
+    await request(app).post('/api/whitelist').send({ whitelist: [{ tag: ' A ' }, { tag: 'B', parent: 'P', status: 2, expiryDate: 5 }, { tag: '' }, null] });
+    await request(app).post('/api/whitelist').send({ tag: 'C', status: 2 });
+    await request(app).post('/api/whitelist').send({ tag: 'C', status: 1, parent: 'P', expiryDate: 7 });
+    expect(await tags()).toEqual(['A', 'B', 'C', null]);
+    expect(await tags('?index=2')).toEqual(['C', null]);
+    expect(await tags('?index=-1')).toEqual(['A', 'B', 'C', null]);
+    const { whitelist } = (await request(app).get('/api/whitelist')).body;
+    expect(whitelist[0]).toMatchObject({ parent: '(null)', status: 1 });
+    expect(whitelist.slice(1, 3)).toEqual([{ tag: 'B', parent: 'P', status: 2, expiryDate: 5 }, { tag: 'C', parent: 'P', status: 1, expiryDate: 7 }]);
+
+    await request(app).delete('/api/whitelist?tag=B').expect(200);
+    await request(app).delete('/api/whitelist?tag=unknown').expect(200);
+    expect(await tags()).toEqual(['A', 'C', null]);
+    await request(app).delete('/api/whitelist').expect(200);
+    expect(await tags()).toEqual([null]);
+  });
+});
+
+describe('ACE properties and lists', () => {
+  it('gives properties by id with the values of this charger, and by page', async () => {
+    const all = (await request(app).get('/api/prop?category=generic').expect(200)).body;
+    const [first, second] = all.properties;
+    const some = (await request(app).get(`/api/prop?ids=${first.id},%20${second.id},nope`).expect(200)).body;
+    expect(some).toMatchObject({ total: 2 });
+    expect(some.properties.map((p: any) => p.id)).toEqual([first.id, second.id]);
+    expect((await request(app).get('/api/prop')).body.properties).toHaveLength(all.properties.length);
+    expect((await request(app).get('/api/prop?cat=nope')).body).toMatchObject({ properties: [], total: 0 });
+    expect((await request(app).get('/api/prop?cat=generic&offset=1')).body.properties[0].id).toBe(second.id);
+  });
+
+  it('has a log, transactions and charging profiles', async () => {
+    const { log, offset } = (await request(app).get('/api/log?offset=32').expect(200)).body;
+    expect([offset, log.length, log[0].startsWith('32_')]).toEqual([32, 16, true]);
+    expect((await request(app).get('/api/log?offset=x')).body.offset).toBe(0);
+    expect((await request(app).get('/api/transactions?offset=3').expect(200)).body).toEqual({ version: 2, '3_dto': 0 });
+    expect((await request(app).get('/api/chargingprofiles').expect(200)).body).toEqual({ version: 2, ChargingProfileIDs: [] });
+  });
+
+  it('describes itself for UPnP', async () => {
+    const device = (await request(app).get('/device.xml?evseId=%3Cb%3E%26').expect(200)).text;
+    expect(device).toContain('<friendlyName>&lt;b&gt;&amp;</friendlyName>');
+    expect((await request(app).get('/device.xml?evseId=ACE-TEST-1')).text).toContain('<serialNumber>ACE-TEST-1</serialNumber>');
+    expect((await request(app).get('/upnp/deviceinfo/scpd.xml').expect(200)).text).toContain('GetDeviceInfo');
+    expect((await request(app).post('/upnp/deviceinfo/control').expect(200)).text).toContain('<SerialNumber>ACE-TEST-1</SerialNumber>');
+    await request(app).get('/upnp/deviceinfo/event').expect(200, 'OK');
+    expect((await request(app).get('/').expect(200)).text).toContain('Device online');
+    expect((await request(app).get('/nope').expect(404)).body).toEqual({ error: 'not_found', path: '/nope' });
+  });
+});
+
+describe('ACE password', () => {
+  const login = (password?: string, more = {}) => request(app).post('/api/login').send({ username: 'admin', password, ...more });
+
+  it('is changed in every way that the installer app uses, until a factory reset', async () => {
+    await request(app).post('/api/password').send({ oldpassword: 'x', newpassword: 'first' }).expect(200);
+    await login('wrong').expect(401);
+    expect((await login('first', { newpassword: 'second' }).expect(200)).body.passwordChanged).toBe(true);
+    await login('first').expect(401);
+    await request(app).put('/api/password').send({ password: 'third' }).expect(200);
+    await login('second').expect(401);
+    await login('third').expect(200);
+    for (const send of [request(app).post('/api/password'), request(app).put('/api/password')]) await send.send({}).expect(200);
+    await login('third').expect(200);
+    await request(app).post('/api/cmd').send({ cmd: 'factoryreset' }).expect(200);
+    await login().expect(200);
+  });
+});
+
+describe('ACE firmware and reboot', () => {
+  it('takes an upload, and is away for a while after a reboot', async () => {
+    await request(app).post('/api/firmware').set('content-type', 'application/octet-stream').send(Buffer.alloc(5_000, 1)).expect(200);
+    expect((await request(app).get('/api/firmware')).body).toMatchObject({ progress: 100, inactive_image: 'B', status: 2 });
+
+    const start = Date.now();
+    await request(app).post('/api/cmd').send({ command: 'reboot' }).expect(200);
+    await request(app).post('/api/cmd').send({ action: 'reboot' }).expect(200); // still one reboot
+    expect((await request(app).get('/api/firmware')).body).toMatchObject({ progress: 0, inactive_image: null });
+    await vi.waitFor(() => expect(request(app).get('/api/log')).rejects.toThrow(/socket hang up|ECONNRESET/), 2_000);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start + 20_000);
+    try {
+      await request(app).get('/api/log').expect(200);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

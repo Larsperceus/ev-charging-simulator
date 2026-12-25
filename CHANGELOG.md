@@ -61,6 +61,9 @@ These follow OCPP 1.6, OCPP-J and their errata more closely, and may change the 
 ### Fixed
 - The identity of the charger is escaped in the URL, and an empty payload may be `null`.
 - A request with a message id that is too long or still in use is refused, and an unexpected problem is answered with `InternalError`.
+- The standalone server ignored `meter` in `evse-config.json`.
+- With discovery on, the server answered every SSDP message instead of only searches, so that two simulators in one network could keep sending each other answers.
+- mDNS questions were not answered for a brand profile with capitals in `serviceType` or `instancePrefix`.
 - Clock-aligned `MeterValues` were sometimes sent twice for the same time.
 - `MeterValues` keep their interval when the connection comes back.
 - The CSMS can send a new firmware update as soon as it hears that the previous one failed.

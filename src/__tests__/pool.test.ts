@@ -157,6 +157,17 @@ describe('charge()', () => {
     expect(minutesFromNow(charger.getClient().now())).toBe(0);
   });
 
+  it('keeps the messages of such sessions in the order of time', async () => {
+    const { pool, calls } = await connected([{ evseId: 'EV-1', connectors: 2 }]);
+    const charger = pool.get(1);
+    calls.length = 0;
+    await Promise.all([charger.charge({ minutes: 30, ev: {} }), charger.charge({ minutes: 30, connectorId: 2, ev: {} })]);
+    const statuses = calls.filter(c => c.action === 'StatusNotification' && c.payload.connectorId === 1);
+    expect(statuses[0].payload.status).toBe('Preparing');
+    const start = calls.find(c => c.action === 'StartTransaction' && c.payload.connectorId === 1)!;
+    expect(Date.parse(statuses[0].payload.timestamp)).toBeLessThanOrEqual(Date.parse(start.payload.timestamp));
+  });
+
   it('puts the clock back when the session does not start', async () => {
     const { pool } = await connected(1);
     await expect(pool.get(1).charge({ connectorId: 9 })).rejects.toThrow('connector_not_found');

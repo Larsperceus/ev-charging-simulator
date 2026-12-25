@@ -361,7 +361,7 @@ export class OcppClient {
   private followsCsmsClock = true;
   private clockSetByHand = false;
   /** The clock as it was before the sessions of endingNow(). */
-  private realClock: { sessions: number; offsetMs: number; followsCsms: boolean } | undefined;
+  private realClock: { sessions: number; starting: boolean; offsetMs: number; followsCsms: boolean } | undefined;
   private meterVariation = 0.1;
   private meterAuto = true;
 
@@ -675,8 +675,10 @@ export class OcppClient {
     const { volts } = this.power;
     if (connectorId === 0) {
       const phases = this.installedPhases().filter(phase => !this.isPhaseLost(phase)).length;
-      const amps = Math.min(this.stationAmps(), this.toAmps(this.stationLimit(), phases));
-      return { amps, volts, phases: this.power.phases, watts: amps * volts * phases };
+      const limit = this.stationLimit();
+      const amps = Math.min(this.stationAmps(), this.toAmps(limit, phases));
+      const watts = Math.min(amps * volts * phases, limit?.unit === 'W' ? limit.limit : Infinity);
+      return { amps, volts, phases: this.power.phases, watts };
     }
     const c = this.requireConnector(connectorId);
     const limits = [this.stationLimit(), this.connectorLimit(c)];
@@ -974,10 +976,13 @@ export class OcppClient {
     const inUse = [...this.connectors.values()].some(c => c.transactionId != null);
     if (!(minutes > 0 && Number.isFinite(minutes)) || this.clockSetByHand || inUse) return session();
 
-    const real = this.realClock ??= { sessions: 0, offsetMs: this.clockOffsetMs, followsCsms: this.followsCsmsClock };
+    const real = this.realClock ??= { sessions: 0, starting: true, offsetMs: this.clockOffsetMs, followsCsms: this.followsCsmsClock };
+    if (!real.starting) return session();
     real.sessions += 1;
     this.followsCsmsClock = false;
     this.clockOffsetMs -= minutes * 60_000;
+    await Promise.resolve(); // sessions that are started together all move the clock before the first message
+    real.starting = false;
     try {
       return await session();
     } finally {
@@ -1089,7 +1094,7 @@ export class OcppClient {
   /** Amps per phase; Infinity without a limit. */
   private toAmps(limit: ChargingLimit | undefined, phases: number): number {
     if (!limit) return Infinity;
-    return limit.unit === 'A' ? limit.limit : limit.limit / (this.power.volts * Math.max(1, phases));
+    return limit.unit === 'A' ? limit.limit : limit.limit / (this.power.volts * this.power.factor * Math.max(1, phases));
   }
 
   private nextLimitChange(): number {
@@ -1192,7 +1197,7 @@ export class OcppClient {
         this.installedPhases(connectorId).length, station.limit?.phases ?? 3, connector.limit?.phases ?? 3);
       const amps = Math.min(
         hardwareAmps, this.toAmps(station.limit, numberPhases), this.toAmps(connector.limit, numberPhases));
-      const limit = Math.round((chargingRateUnit === 'A' ? amps : amps * this.power.volts * numberPhases) * 10) / 10;
+      const limit = Math.round((chargingRateUnit === 'A' ? amps : amps * this.power.volts * this.power.factor * numberPhases) * 10) / 10;
       const last = periods.at(-1);
       if (last?.limit !== limit || last.numberPhases !== numberPhases) {
         if (periods.length === MAX_COMPOSITE_PERIODS) {
@@ -1222,17 +1227,19 @@ export class OcppClient {
   /**
    * Amps per phase for every charging connector: limited by the station, the connector and the car.
    * When shared, or with a maximum for the station set by the CSMS, everyone gets an equal part and what a car does not need goes to the others.
-   * `offerTo` is counted as charging and without the limit of its car.
+   * `offerTo` is counted as charging and without the limit of its car. With `exporting`, cars that feed back get their part too.
    */
-  private divideAmps(offerTo?: Connector): Map<number, number> {
+  private divideAmps(offerTo?: Connector, exporting = false): Map<number, number> {
+    const feedsBack = (c: Connector) => exporting && c.exportWatts > 0 && !c.ev?.isEmpty;
     const takers = [...this.connectors.values()]
-      .filter(c => c === offerTo || (c.state === ConnectorState.Charging && c.exportWatts === 0))
+      .filter(c => c === offerTo || (c.state === ConnectorState.Charging && (c.exportWatts === 0 || feedsBack(c))))
       .map(c => {
         const phases = this.usablePhases(c);
         const connectorLimit = Math.min(
           this.stationAmps(), this.connectorPower.get(c.id)?.amps ?? Infinity, this.derating.get(c.id) ?? Infinity,
           this.toAmps(this.connectorLimit(c), phases.length));
-        const carLimit = c === offerTo ? Infinity : (c.ev?.acceptedWatts ?? Infinity) / (this.power.volts * phases.length * this.power.factor);
+        const carWatts = feedsBack(c) ? c.exportWatts : c.ev?.acceptedWatts ?? Infinity;
+        const carLimit = c === offerTo ? Infinity : carWatts / (this.power.volts * phases.length * this.power.factor);
         return { id: c.id, phases, limit: Math.min(connectorLimit, carLimit), amps: 0 };
       })
       .filter(taker => taker.phases.length > 0);
@@ -1247,7 +1254,7 @@ export class OcppClient {
     let open = takers.filter(taker => taker.limit > 0);
     while (open.length > 0) {
       const users = (phase: Phase) => open.filter(taker => taker.phases.includes(phase)).length;
-      const wattsPerAmp = this.power.volts * open.reduce((sum, taker) => sum + taker.phases.length, 0);
+      const wattsPerAmp = this.power.volts * this.power.factor * open.reduce((sum, taker) => sum + taker.phases.length, 0);
       const step = Math.min(
         freeWatts / wattsPerAmp,
         ...open.map(taker => taker.limit - taker.amps),
@@ -1277,7 +1284,7 @@ export class OcppClient {
     if (c.exportWatts === 0 || c.state !== ConnectorState.Charging || c.ev?.isEmpty || phases.length === 0) {
       return { amps: 0, watts: 0, phases: [] };
     }
-    const amps = Math.min(c.exportWatts / wattsPerAmp, this.divideAmps(c).get(c.id) ?? 0);
+    const amps = this.divideAmps(undefined, true).get(c.id) ?? 0;
     return { amps, watts: amps * wattsPerAmp, phases };
   }
 

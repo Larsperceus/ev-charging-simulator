@@ -458,3 +458,41 @@ describe('optional configuration', () => {
     }
   });
 });
+
+describe('limits on power', () => {
+  const profile = (limit: number) => ({
+    chargingProfileId: 1, stackLevel: 0, chargingProfilePurpose: 'TxDefaultProfile', chargingProfileKind: 'Relative',
+    chargingSchedule: { chargingRateUnit: 'W', chargingSchedulePeriod: [{ startPeriod: 0, limit, numberPhases: 1 }] },
+  });
+
+  it('allows the watts of a profile, also with a power factor', async () => {
+    const t = await setup({ power: { amps: 10, volts: 200, factor: 0.8 }, meter: { startWh: 0, variation: 0, auto: false } });
+    expect(await t.request('SetChargingProfile', { connectorId: 1, csChargingProfiles: profile(1_000) })).toEqual({ status: 'Accepted' });
+    await t.charger.localStart();
+    await t.charger.fastForward(60);
+    expect(t.charger.getMeterValue()).toBeCloseTo(1_000);
+    expect(t.charger.getPower(1).watts).toBe(1_000);
+    const composite = await t.request('GetCompositeSchedule', { connectorId: 1, duration: 60, chargingRateUnit: 'W' });
+    expect(composite.chargingSchedule.chargingSchedulePeriod[0].limit).toBe(1_000);
+
+    // The same for a maximum for the whole station
+    await t.request('ClearChargingProfile', {});
+    await t.request('SetChargingProfile', { connectorId: 0, csChargingProfiles: { ...profile(800), chargingProfilePurpose: 'ChargePointMaxProfile', chargingProfileKind: 'Absolute',
+      chargingSchedule: { ...profile(800).chargingSchedule, startSchedule: new Date(0).toISOString() } } });
+    await t.charger.fastForward(60);
+    expect(t.charger.getMeterValue()).toBeCloseTo(1_800);
+    expect(t.charger.getPower().watts).toBe(800);
+  });
+
+  it('divides shared power over the cars that feed back', async () => {
+    const t = await setup({ connectors: 2, power: { amps: 10, volts: 200, shared: true }, meter: { startWh: 0, variation: 0, auto: false } });
+    const watts = () => t.charger.getClient().getStateAll().map(c => c.watts);
+    for (const id of [1, 2]) {
+      await t.charger.localStart(id);
+      await t.charger.simulate.evExports(2, id);
+    }
+    expect(watts()).toEqual([-1_000, -1_000]);
+    await t.charger.simulate.evExports(0.5, 2);
+    expect(watts()).toEqual([-1_500, -500]); // what one does not use goes to the other
+  });
+});

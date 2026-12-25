@@ -359,6 +359,9 @@ export class OcppClient {
   private clockOffsetMs = 0;
   /** Until the clock is set or moved by hand. */
   private followsCsmsClock = true;
+  private clockSetByHand = false;
+  /** The clock as it was before the sessions of endingNow(). */
+  private realClock: { sessions: number; offsetMs: number; followsCsms: boolean } | undefined;
   private meterVariation = 0.1;
   private meterAuto = true;
 
@@ -952,6 +955,7 @@ export class OcppClient {
   public setClock(date: Date): void {
     if (Number.isNaN(date.getTime())) throw new RangeError('Invalid date');
     this.followsCsmsClock = false;
+    this.clockSetByHand = true;
     this.moveClock(date);
   }
 
@@ -962,9 +966,39 @@ export class OcppClient {
     if (Math.abs(time - this.now().getTime()) >= 1_000) this.moveClock(new Date(time)); // less is just the network
   }
 
+  /**
+   * Runs a session of `minutes` that uses fastForward() with the clock set back, so that it ends now: a CSMS may refuse
+   * a StopTransaction from the future. Leaves a clock alone that was set by hand, or that a running transaction uses.
+   */
+  public async endingNow<T>(minutes: number, session: () => Promise<T>): Promise<T> {
+    const inUse = [...this.connectors.values()].some(c => c.transactionId != null);
+    if (!(minutes > 0 && Number.isFinite(minutes)) || this.clockSetByHand || inUse) return session();
+
+    const real = this.realClock ??= { sessions: 0, offsetMs: this.clockOffsetMs, followsCsms: this.followsCsmsClock };
+    real.sessions += 1;
+    this.followsCsmsClock = false;
+    this.clockOffsetMs -= minutes * 60_000;
+    try {
+      return await session();
+    } finally {
+      real.sessions -= 1;
+      if (real.sessions === 0) {
+        this.realClock = undefined;
+        if (!this.clockSetByHand) {
+          this.followsCsmsClock = real.followsCsms;
+          this.changeClock(real.offsetMs);
+        }
+      }
+    }
+  }
+
   private moveClock(date: Date): void {
-    this.clockOffsetMs = date.getTime() - Date.now();
+    this.changeClock(date.getTime() - Date.now());
     this.security?.record('SettingSystemTime');
+  }
+
+  private changeClock(offsetMs: number): void {
+    this.clockOffsetMs = offsetMs;
     if (this.alignedTimer) this.scheduleAlignedValues();
     for (const c of this.reservable()) this.watchReservation(c);
     void this.applyChargingLimits();

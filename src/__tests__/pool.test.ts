@@ -131,6 +131,44 @@ describe('charge()', () => {
     expect(pool.get(1).getState()).toBe('Charging');
     await expect(pool.get(1).charge()).rejects.toThrow('Charging on connector 1 of EVSE-001 did not start: already_charging');
   });
+
+  const minutesFromNow = (time: string | Date) => Math.round((new Date(time).getTime() - Date.now()) / 60_000) + 0; // no -0
+  const times = (calls: Array<{ action: string; payload: any }>, action: string) =>
+    calls.filter(c => c.action === action).map(c => minutesFromNow(c.payload.timestamp));
+
+  it('ends the session now, because a CSMS may refuse times in the future', async () => {
+    const { pool, calls } = await connected(1);
+    const charger = pool.get(1);
+    await charger.charge({ minutes: 60 });
+    await charger.charge({ minutes: 60 });
+    expect(times(calls, 'StartTransaction')).toEqual([-60, -60]);
+    expect(times(calls, 'StopTransaction')).toEqual([0, 0]);
+    const metered = calls.filter(c => c.action === 'MeterValues').map(c => minutesFromNow(c.payload.meterValue[0].timestamp));
+    expect(metered.slice(0, 4)).toEqual([-45, -30, -15, 0]);
+    expect(minutesFromNow(charger.getClient().now())).toBe(0);
+  });
+
+  it('does so for sessions at the same time too', async () => {
+    const { pool, calls } = await connected([{ evseId: 'EV-1', connectors: 2 }]);
+    const charger = pool.get(1);
+    await Promise.all([charger.charge({ minutes: 60 }), charger.charge({ minutes: 60, connectorId: 2 })]);
+    expect(times(calls, 'StopTransaction')).toHaveLength(2);
+    expect(Math.max(...times(calls, 'StopTransaction'))).toBeLessThanOrEqual(0);
+    expect(minutesFromNow(charger.getClient().now())).toBe(0);
+  });
+
+  it('puts the clock back when the session does not start', async () => {
+    const { pool } = await connected(1);
+    await expect(pool.get(1).charge({ connectorId: 9 })).rejects.toThrow('connector_not_found');
+    expect(minutesFromNow(pool.get(1).getClient().now())).toBe(0);
+  });
+
+  it('starts at the time that was set by hand', async () => {
+    const { pool, calls } = await connected(1);
+    pool.get(1).setClock(new Date(Date.now() - 600 * 60_000));
+    await pool.get(1).charge({ minutes: 60 });
+    expect([times(calls, 'StartTransaction'), times(calls, 'StopTransaction')]).toEqual([[-600], [-540]]);
+  });
 });
 
 describe('fixtures', () => {

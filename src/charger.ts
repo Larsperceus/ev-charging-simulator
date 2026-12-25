@@ -53,7 +53,7 @@ export type ChargeOptions = {
   idTag?: string;
   /** Plugs in this car first and unplugs it afterwards. */
   ev?: EvOptions;
-  /** How long to charge, without waiting for it. Default 30; 0 skips it. */
+  /** How long to charge, without waiting for it: the session started this long ago. Default 30; 0 skips it. */
   minutes?: number;
   /** Set to false to leave the session running. Default true. */
   stop?: boolean;
@@ -185,8 +185,11 @@ export class Charger {
   }
 
   /** A whole charging session: plug in, start, charge, stop and unplug. Throws if it cannot start. */
-  public async charge(options: ChargeOptions = {}): Promise<ChargeResult> {
-    const { connectorId = 1, idTag, ev, minutes = 30, stop = true } = options;
+  public charge(options: ChargeOptions = {}): Promise<ChargeResult> {
+    return this.client.endingNow(options.minutes ?? 30, () => this.runSession(options));
+  }
+
+  private async runSession({ connectorId = 1, idTag, ev, minutes = 30, stop = true }: ChargeOptions): Promise<ChargeResult> {
     if (ev) await this.plugIn(ev, connectorId);
     const before = this.getMeterValue(connectorId);
     const started = await this.localStart(connectorId, idTag);

@@ -35,6 +35,7 @@ These follow OCPP 1.6, OCPP-J and their errata more closely, and may change the 
 - A `StartTransaction` that the CSMS cannot process no longer ends the start: the charger charges on and sends it again, and uses `transactionId` -1 when that does not help. `localStart()` then gives a negative id instead of throwing.
 - Invalid requests get the error code that fits, such as `ProtocolError` for a missing field and `PropertyConstraintViolation` for a wrong value, instead of always `FormationViolation`. `SetChargingProfile` for an unknown connector gets `PropertyConstraintViolation`.
 - `AuthorizationKey` is the hexadecimal form of a password of 16 to 20 bytes. Plain text is rejected.
+- `charge()` ends the session now and starts it `minutes` ago, instead of ending it in the future, which a CSMS such as SteVe refuses. After `setClock()` it still starts at that time.
 - `RemoteStartTransaction` is accepted before the charger authorizes the card, instead of rejected when the CSMS refuses it. With `LocalPreAuthorize` a card that the charger knows is not authorized again.
 - The answer to a request goes out before the messages that follow from it, such as a `StatusNotification`.
 - A car that is unplugged during a transaction is reported as `Finishing` right away, no longer as `SuspendedEV` first.

@@ -175,7 +175,11 @@ A whole session in one call: start, charge for `minutes` (default 30, without wa
 await charger.charge({ idTag: 'RFID-001', minutes: 60, ev: { soc: 20, targetSoc: 80 } });
 ```
 
-With `ev` the car is plugged in first and unplugged afterwards. `stop: false` leaves the session running. Also takes a `connectorId`. It uses [`fastForward()`](#predictable-metering), which moves the clock of the charger ahead for all its connectors.
+With `ev` the car is plugged in first and unplugged afterwards. `stop: false` leaves the session running. Also takes a `connectorId`. It uses [`fastForward()`](#predictable-metering), which applies to all connectors of the charger.
+
+The session ends now and started `minutes` ago, because a CSMS may refuse times in the future. A charging profile that starts now therefore has no effect on it. If you used `setClock()`, or another connector is charging, the session starts at the time of the charger instead.
+
+With `stop: false`, a CSMS that sorts statuses by their time may keep showing the connector as `Available`, because the charger reported that after the start of the session. Use `setClock()` before `connect()` to prevent it.
 
 #### `getPower(connectorId?: number): { amps: number; volts: number; phases: 1 | 3; watts: number }`
 

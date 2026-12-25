@@ -1,31 +1,26 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { readFile, writeFile, unlink } from 'fs/promises';
-import { resolve } from 'path';
+import { mkdir, mkdtemp, rm, writeFile, unlink } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join, resolve } from 'path';
 import { loadEvseConfig } from '../evseConfig.js';
 import { loadChargersFromConfig, createChargers, type Charger } from '../charger.js';
 import { ConnectorState } from '../ocppClient.js';
 
-const configPath = resolve(process.cwd(), 'evse-config.json');
-let originalConfig: string | null = null;
+// Other test files read the real one at the same time
+const projectDir = process.cwd();
+let configPath: string;
 
 beforeAll(async () => {
-  try {
-    originalConfig = await readFile(configPath, 'utf8');
-  } catch {
-    originalConfig = null;
-  }
+  const dir = await mkdtemp(join(tmpdir(), 'config-'));
+  await mkdir(join(dir, 'evse-config'));
+  process.chdir(dir);
+  configPath = resolve('evse-config.json');
 });
 
 afterAll(async () => {
-  if (originalConfig !== null) {
-    await writeFile(configPath, originalConfig, 'utf8');
-    return;
-  }
-  try {
-    await unlink(configPath);
-  } catch {
-    // ignore
-  }
+  const dir = process.cwd();
+  process.chdir(projectDir);
+  await rm(dir, { recursive: true, force: true });
 });
 
 describe('evse-config.json', () => {

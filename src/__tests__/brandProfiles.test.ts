@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { readFile, writeFile, unlink } from 'fs/promises';
-import { resolve } from 'path';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join, resolve } from 'path';
 import {
   loadBrandProfiles,
   selectBrandProfile,
@@ -9,28 +10,20 @@ import {
   normalizeBrandProfilesConfig,
 } from '../brandProfiles.js';
 
-const configPath = resolve(process.cwd(), 'brand-profiles.json');
-let originalBrandProfiles: string | null = null;
+// Other test files read the real one at the same time
+const projectDir = process.cwd();
+let configPath: string;
 
 beforeAll(async () => {
-  try {
-    originalBrandProfiles = await readFile(configPath, 'utf8');
-  } catch {
-    originalBrandProfiles = null;
-  }
+  const dir = await mkdtemp(join(tmpdir(), 'config-'));
+  process.chdir(dir);
+  configPath = resolve('brand-profiles.json');
 });
 
 afterAll(async () => {
-  if (originalBrandProfiles !== null) {
-    await writeFile(configPath, originalBrandProfiles, 'utf8');
-    return;
-  }
-
-  try {
-    await unlink(configPath);
-  } catch {
-    // ignore
-  }
+  const dir = process.cwd();
+  process.chdir(projectDir);
+  await rm(dir, { recursive: true, force: true });
 });
 
 describe('brand profiles', () => {
@@ -118,14 +111,9 @@ describe('brand profiles', () => {
     expect(selectBrandProfile(parsed ?? null, undefined)?.name).toBe('alpha');
   });
 
-  it('returns null when brand-profiles file is missing', async () => {
-    try {
-      await unlink(configPath);
-    } catch {
-      // ignore
-    }
-
-    await expect(loadBrandProfiles()).resolves.toBeNull();
+  it('uses the profiles of the package when the folder has no brand-profiles file', async () => {
+    await rm(configPath, { force: true });
+    expect((await loadBrandProfiles())?.brands).toHaveProperty('alfen');
   });
 
   it('returns null when brand-profiles file is malformed json', async () => {

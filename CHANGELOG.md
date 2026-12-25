@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The security extension of OCPP 1.6 (edition 4), turned on with `security`: renewing the certificate of the charger, managing root certificates, changing `SecurityProfile`, security events, `SignedUpdateFirmware`, `GetLog` and `ExtendedTriggerMessage`. Off by default.
 - `charger.simulate.failNext()`: lets a firmware download, signature check, installation or log upload fail.
 - `charger.simulate.reboot()`: the charger restarts by itself and stops its transactions with reason `Reboot`.
+- `fixedCable: true`: a charger with its own cable, which answers `UnlockConnector` with `NotSupported`.
+- `simulate.powerLoss({ backupPower: true })`: the charger stops its transactions before it goes down.
+- Tests for the test cases for charge points that the Open Charge Alliance publishes for OCPP 1.6 (OCTT, 2026-02).
 - `transferFiles: true`: the charger really downloads firmware, checks its signature, and uploads diagnostics and logs, over HTTP(S). Off by default.
 - `StopTransaction` contains the samples of the transaction (`transactionData`) when the CSMS sets `StopTxnSampledData` or `StopTxnAlignedData`. Both are empty by default.
 - `stopConnector(connectorId, idTag)`: stopping with another card, which only works when both cards have the same `parentIdTag`.
@@ -32,6 +35,13 @@ These follow OCPP 1.6, OCPP-J and their errata more closely, and may change the 
 - A `StartTransaction` that the CSMS cannot process no longer ends the start: the charger charges on and sends it again, and uses `transactionId` -1 when that does not help. `localStart()` then gives a negative id instead of throwing.
 - Invalid requests get the error code that fits, such as `ProtocolError` for a missing field and `PropertyConstraintViolation` for a wrong value, instead of always `FormationViolation`. `SetChargingProfile` for an unknown connector gets `PropertyConstraintViolation`.
 - `AuthorizationKey` is the hexadecimal form of a password of 16 to 20 bytes. Plain text is rejected.
+- `RemoteStartTransaction` is accepted before the charger authorizes the card, instead of rejected when the CSMS refuses it. With `LocalPreAuthorize` a card that the charger knows is not authorized again.
+- The answer to a request goes out before the messages that follow from it, such as a `StatusNotification`.
+- A car that is unplugged during a transaction is reported as `Finishing` right away, no longer as `SuspendedEV` first.
+- A reset no longer reports all connectors as `Unavailable` first.
+- The charger restarts after a firmware update, unless the brand profile says otherwise.
+- `ReserveNow` is answered with `Rejected` by a brand without reservations, instead of an error.
+- With a reservation for connector 0, the last free connector is reported as `Reserved`.
 - `TriggerMessage` for a `BootNotification` is rejected once the charger is accepted.
 - After a refused card (`DeAuthorized`) the cable of a plugged-in car stays locked until that card or one of its group is presented.
 - While new firmware waits for a transaction to end, the other connectors are `Unavailable`.
@@ -50,6 +60,9 @@ These follow OCPP 1.6, OCPP-J and their errata more closely, and may change the 
 ### Fixed
 - The identity of the charger is escaped in the URL, and an empty payload may be `null`.
 - A request with a message id that is too long or still in use is refused, and an unexpected problem is answered with `InternalError`.
+- `MeterValues` keep their interval when the connection comes back.
+- The CSMS can send a new firmware update as soon as it hears that the previous one failed.
+- A transaction that started offline is reported as `Charging` before it is suspended or stopped because of a refused card.
 - `ReserveNow` with an existing `reservationId` replaces that reservation. Reservations follow the clock of the charger, and end when the connector becomes faulted or unavailable.
 - `UnlockConnector` no longer makes an unavailable connector available, and a connector stays unavailable through a fault.
 - `transactionId` 0 and `reservationId` 0 are accepted.

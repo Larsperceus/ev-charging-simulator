@@ -119,6 +119,7 @@ export class Charger {
     }
 
     this.client.requirePlugIn = properties.requirePlugIn === true;
+    this.client.fixedCable = properties.fixedCable === true;
     this.client.auth = properties.auth ?? null;
     this.client.tls = properties.tls ?? {};
     if (properties.security) this.client.enableSecurity(properties.security === true ? {} : properties.security);

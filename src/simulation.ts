@@ -37,10 +37,11 @@ export class ChargerSimulator {
 
   /**
    * Mains power fails: the connection dies without a goodbye. After `forMs` the charger boots again
-   * and reports the cut-off transactions with reason PowerLoss. Resolves when it is back online.
+   * and reports the cut-off transactions with reason PowerLoss. With `backupPower` it still stops them
+   * before it goes down. Resolves when it is back online.
    */
-  public powerLoss({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
-    return this.client.losePower(forMs);
+  public powerLoss({ forMs = 5_000, backupPower = false }: { forMs?: number; backupPower?: boolean } = {}): Promise<void> {
+    return this.client.losePower(forMs, backupPower);
   }
 
   /** Only the network fails: charging continues. Resolves when the charger is back online. */

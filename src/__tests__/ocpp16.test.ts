@@ -130,7 +130,7 @@ describe('ending a transaction', () => {
     await t.charger.localStart();
     await t.charger.unplug();
     expect(t.of('StatusNotification').filter(s => s.info).map(s => [s.status, s.info]))
-      .toEqual([['SuspendedEV', 'EV side disconnected'], ['Finishing', 'EV side disconnected']]);
+      .toEqual([['Finishing', 'EV side disconnected']]);
   });
 
   it('gives the kind of reset as the reason', async () => {
@@ -159,7 +159,9 @@ describe('reservations', () => {
     await change(t, 'AuthorizeRemoteTxRequests', 'false');
     await reserve(t, { parentIdTag: 'FAMILY' });
     expect(await t.charger.localStart(1, 'C')).toEqual({ ok: false, reason: 'reservation_conflict' });
-    expect(await t.request('RemoteStartTransaction', { connectorId: 1, idTag: 'D' })).toEqual({ status: 'Rejected' });
+    await t.request('RemoteStartTransaction', { connectorId: 1, idTag: 'D' }); // accepted, but not started
+    await eventually(() => expect(t.of('Authorize').at(-1)).toEqual({ idTag: 'D' }));
+    await new Promise(resolve => setTimeout(resolve, 50));
     expect(await t.request('RemoteStartTransaction', { connectorId: 1, idTag: 'B' })).toEqual({ status: 'Accepted' });
     await eventually(() => expect(t.of('StartTransaction')).toMatchObject([{ idTag: 'B', reservationId: 1 }]));
   });
@@ -300,7 +302,7 @@ describe('talking to the CSMS', () => {
 
 describe('the clock', () => {
   const behind = (ms: number) => ({ currentTime: new Date(Date.now() - ms).toISOString() });
-  const off = (t: Context) => Math.round((t.charger.getClient().now().getTime() - Date.now()) / 60_000);
+  const off = (t: Context) => Math.round((t.charger.getClient().now().getTime() - Date.now()) / 60_000) + 0; // no -0
 
   it('follows the CSMS at boot and with every heartbeat, until it is set by hand', async () => {
     const t = await setup({}, { replies: {

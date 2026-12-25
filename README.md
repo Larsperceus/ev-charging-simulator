@@ -53,6 +53,7 @@ type ChargerProperties = {
   tls?: { ca?; cert?; key?; rejectUnauthorized? }; // see "Security"
   security?: boolean | SecurityOptions;            // see "Security extension"
   requirePlugIn?: boolean;  // a start waits for plugIn(), see "Starting without a car"
+  fixedCable?: boolean;     // the cable is attached to the charger, as with most DC chargers: UnlockConnector answers NotSupported
 };
 
 type ChargerOptions = {
@@ -391,11 +392,14 @@ In Playwright, `withChargers(base, chargers, { strict: true })` does this after 
 
 ### What is supported
 
-All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification, with the corrections of the errata (OCPP 1.6 v4.0 and OCPP-J 1.6). Some rules that are easy to overlook in a test:
+All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification, with the corrections of the errata (OCPP 1.6 v4.0 and OCPP-J 1.6). The [test suite](src/__tests__/octt.test.ts) follows the test cases for charge points that the Open Charge Alliance publishes for its own test tool (OCTT, 2026-02). The simulator has not been certified.
+
+Some rules that are easy to overlook in a test:
 
 - The charger sends one request at a time. If the CSMS does not answer, the next one waits for `MessageTimeout` (15 seconds).
 - After losing only the connection it does not send `BootNotification` again, and reports only the statuses that changed. After a restart or power loss it boots.
 - If the CSMS cannot process `StartTransaction`, charging goes on and the message is sent again. After the last attempt, messages about that transaction have `transactionId` -1.
+- `RemoteStartTransaction` is answered with `Accepted` before the charger asks the CSMS about the card. If the CSMS refuses the card, no transaction follows.
 - `TriggerMessage` for a `BootNotification` is rejected once the charger is accepted.
 - After a refused card the cable stays locked until `stopConnector()` with that card or one of its group, or `UnlockConnector`. This only plays a role with `plugIn()`.
 
@@ -410,6 +414,7 @@ Different from a real charger:
 
 ```typescript
 await charger.simulate.powerLoss({ forMs: 10_000 });          // reports StopTransaction (PowerLoss) after booting
+await charger.simulate.powerLoss({ forMs: 10_000, backupPower: true }); // stops its transactions before it goes down
 await charger.simulate.networkLoss({ forMs: 10_000 });        // charging continues
 await charger.simulate.reboot({ forMs: 10_000 });             // StopTransaction (Reboot) first, then restarts
 await charger.simulate.overheating();                         // HighTemperature, Faulted, transaction ends

@@ -302,11 +302,14 @@ export class OcppClient {
   /** Unavailable until the new firmware is installed. */
   private readonly heldConnectors = new Set<number>();
   /** Requests of the CSMS that are not answered yet. */
+  private isAnswering = false;
   private readonly openRequests = new Set<string>();
   private readonly waitingCalls: WaitingCall[] = [];
 
   /** When set, a start waits for plugIn() for up to ConnectionTimeOut seconds. */
   public requirePlugIn = false;
+  /** The cable belongs to the charger, so there is nothing to lock or unlock. */
+  public fixedCable = false;
   public auth: AuthOptions | null = null;
   public tls: TlsOptions = {};
   private hbTimer: NodeJS.Timeout | null = null;
@@ -435,7 +438,7 @@ export class OcppClient {
         return true;
       },
       reboot: async () => {
-        if (!this.brandProfile?.firmware?.rebootAfterInstall) return;
+        if (this.brandProfile?.firmware?.rebootAfterInstall === false) return;
         await this.reboot(this.rebootDelayMs).catch(e => this.log.warn(`Reboot after firmware failed: ${e.message}`));
       },
       shouldFail: stage => this.takeFailure(stage === 'download' ? 'firmwareDownload' : 'firmwareInstall')
@@ -568,10 +571,24 @@ export class OcppClient {
 
   private endReservation(c: Reservable): void {
     this.clearReservation(c);
+    if (c === this.anyConnector) void this.showStationReservation();
     if (c.state !== ConnectorState.Reserved || c.transactionId != null) return;
     c.state = this.restingState(c);
     this.stationState = this.deriveStationState();
     void this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+  }
+
+  /** A reservation of the station claims no connector in particular, until there is only one left. */
+  private async showStationReservation(): Promise<void> {
+    const free = [...this.connectors.values()].filter(c => !this.isBusy(c) && c.reservationId == null
+      && [ConnectorState.Available, ConnectorState.Reserved].includes(c.state));
+    const isClaimed = this.anyConnector.reservationId != null && free.length === 1;
+    for (const c of free) {
+      if (isClaimed === (c.state === ConnectorState.Reserved)) continue;
+      c.state = isClaimed ? ConnectorState.Reserved : this.restingState(c);
+      this.stationState = this.deriveStationState();
+      await this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+    }
   }
 
   /** Ends the reservation at its expiry date, or right away when that has passed. */
@@ -751,8 +768,11 @@ export class OcppClient {
     return this.returnOnline(forMs);
   }
 
-  /** Like dropConnection(), but transactions end too and are reported with reason PowerLoss afterwards. */
-  public losePower(forMs = 0): Promise<void> {
+  /** Like dropConnection(), but transactions end too, with reason PowerLoss: before it goes down with backup power, otherwise reported afterwards. */
+  public async losePower(forMs = 0, backupPower = false): Promise<void> {
+    if (backupPower) {
+      for (const c of this.connectors.values()) if (c.transactionId != null) await this.doStopConnector(c, 'PowerLoss');
+    }
     const states = this.connectorStates();
     this.powered = false;
     this.acceptedBoot = null;
@@ -906,11 +926,12 @@ export class OcppClient {
     const c = this.requireConnector(connectorId);
     c.ev = undefined;
     if (c.transactionId != null) {
-      await this.setConnectorStatus(connectorId, ConnectorState.SuspendedEV, 'EV side disconnected');
-      if (this.getConfigurationValue('StopTransactionOnEVSideDisconnect') !== 'false') {
-        c.cableLocked = this.getConfigurationValue('UnlockConnectorOnEVSideDisconnect') === 'false';
-        await this.stopTransaction(connectorId, 'EVDisconnected');
+      if (this.getConfigurationValue('StopTransactionOnEVSideDisconnect') === 'false') {
+        await this.setConnectorStatus(connectorId, ConnectorState.SuspendedEV, 'EV side disconnected');
+        return;
       }
+      c.cableLocked = !this.fixedCable && this.getConfigurationValue('UnlockConnectorOnEVSideDisconnect') === 'false';
+      await this.stopTransaction(connectorId, 'EVDisconnected');
       return;
     }
     if (c.state === ConnectorState.Preparing || c.state === ConnectorState.Finishing) {
@@ -1734,23 +1755,27 @@ export class OcppClient {
   /** Tells the CSMS the real connector states and picks up transactions that outlived the connection. */
   private async syncWithCsms(booted: boolean): Promise<void> {
     for (const c of this.connectors.values()) {
-      if (c.transactionId != null) this.startMeterLoop(c);
+      if (c.transactionId != null && !c.meterTimer) this.startMeterLoop(c); // one that kept running keeps its rhythm
     }
     this.scheduleAlignedValues();
     await this.deliverTransactionMessages();
     await this.applyChargingLimits();
     if (booted) this.lastStatuses.clear();
     this.reportedStationStatus = this.getStationStatus();
-    for (const id of [0, ...this.connectors.keys()]) {
-      const payload = this.statusPayload(id, this.connectors.get(id)?.state ?? this.getStationStatus());
-      const last = this.lastStatuses.get(id);
-      const isKnown = last?.status === payload.status && last.errorCode === payload.errorCode;
-      if (!isKnown) await this.safeCall('StatusNotification', payload);
-    }
+    for (const id of [0, ...this.connectors.keys()]) await this.reportStatus(id);
+  }
+
+  /** Unless the CSMS already knows it. */
+  private async reportStatus(id: number): Promise<void> {
+    const payload = this.statusPayload(id, this.connectors.get(id)?.state ?? this.getStationStatus());
+    const last = this.lastStatuses.get(id);
+    const isKnown = last?.status === payload.status && last.errorCode === payload.errorCode;
+    if (!isKnown) await this.safeCall('StatusNotification', payload);
   }
 
   /** Reports connector 0 if its status changed. */
   private async syncStationStatus(): Promise<void> {
+    await this.showStationReservation();
     const status = this.getStationStatus();
     if (status === this.reportedStationStatus) return;
     this.reportedStationStatus = status;
@@ -1900,14 +1925,8 @@ export class OcppClient {
 
     const statesBeforeReboot = this.connectorStates();
 
-    // Notify Unavailable (common practice before restart)
-    await this.safeCall('StatusNotification', this.statusPayload(0, ConnectorState.Unavailable));
-    for (const c of this.connectors.values()) {
-      if (c.state !== ConnectorState.Unavailable) {
-        c.state = ConnectorState.Unavailable;
-        await this.safeCall('StatusNotification', this.statusPayload(c.id, ConnectorState.Unavailable));
-      }
-    }
+    // Nothing can start anymore. The CSMS hears the real states after the restart
+    for (const c of this.connectors.values()) c.state = ConnectorState.Unavailable;
 
     this.stopTimers();
     this.rejectAllPendingRequests('Charger rebooting');
@@ -1996,7 +2015,7 @@ export class OcppClient {
     });
   }
   private sendNextCall(): void {
-    while (this.pending.size === 0) {
+    while (this.pending.size === 0 && !this.isAnswering) {
       const call = this.waitingCalls.shift();
       if (!call) return;
       const { action, payload } = call;
@@ -2166,13 +2185,24 @@ export class OcppClient {
 
     this.openRequests.add(uniqueId);
     try {
-      await this.handleRequest(uniqueId, action, payload);
+      await this.answerFirst(() => this.handleRequest(uniqueId, action, payload));
     } catch (err: unknown) {
       const reason = err instanceof Error ? err.message : String(err);
       this.log.error(`${action} failed: ${reason}`);
       if (this.openRequests.has(uniqueId)) this.sendCallError(uniqueId, 'InternalError', reason);
     } finally {
       this.openRequests.delete(uniqueId);
+    }
+  }
+
+  /** What the charger sends because of a request, goes out after the answer to it. */
+  private answerFirst<T>(handle: () => T): T {
+    this.isAnswering = true;
+    try {
+      return handle();
+    } finally {
+      this.isAnswering = false;
+      this.sendNextCall();
     }
   }
 
@@ -2203,6 +2233,11 @@ export class OcppClient {
     }
 
     // Without the extension its messages are not supported; with it, firmware must be signed
+    if (action === 'ReserveNow' && !isActionAllowed(this.brandProfile, action)) {
+      this.sendCallResult(uniqueId, { status: 'Rejected' }, 'ReserveNow.CALLRESULT'); // OCPP 1.6 has a status for this
+      return;
+    }
+
     if (SECURITY_ACTIONS.includes(action) || !isActionAllowed(this.brandProfile, action) || (this.security && action === 'UpdateFirmware')) {
       this.sendCallError(uniqueId, 'NotSupported', `Action not supported: ${action}`);
       return;
@@ -2351,12 +2386,8 @@ export class OcppClient {
     }
 
     await this.whileStarting(c, async () => {
-      if (!await this.authorizeRemote(c, payload.idTag)) {
-        reply('Rejected');
-        return;
-      }
-      reply('Accepted');
-      if (!await this.waitForCar(c)) return;
+      reply('Accepted'); // it only says that the charger will try
+      if (!await this.authorizeRemote(c, payload.idTag) || !await this.waitForCar(c)) return;
       await this.beginTransaction(c, payload.idTag, this.profileFrom(payload));
     });
   }
@@ -2364,7 +2395,14 @@ export class OcppClient {
   private async authorizeRemote(c: Connector, idTag: string): Promise<boolean> {
     const mustAsk = this.reservationAllows(c, idTag) === 'ask';
     if (!mustAsk && this.getConfigurationValue('AuthorizeRemoteTxRequests') === 'false') return true;
+    if (this.isPreAuthorized(c, idTag)) return true;
     return await this.authorize(idTag) === 'Accepted' && this.reservationAllows(c, idTag) === 'yes';
+  }
+
+  /** The charger knows the card, and does not have to ask the CSMS first. */
+  private isPreAuthorized(c: Connector, idTag: string): boolean {
+    return this.reservationAllows(c, idTag) === 'yes'
+      && this.getConfigurationValue('LocalPreAuthorize') === 'true' && this.knowsIdTag(idTag) === true;
   }
 
   /** Resolves to false if no car was plugged in within ConnectionTimeOut (0 waits forever), or the wait was cut short. */
@@ -2536,7 +2574,8 @@ export class OcppClient {
         this.rememberIdTag(idTag, result.idTagInfo as OcppPayload | undefined);
         if (assigned === null || c.transactionId !== localTransactionId) return;
         c.transactionId = assigned;
-        void this.endIfDeauthorized(c, result);
+        // The CSMS first has to know that it was charging
+        void this.reportStatus(c.id).then(() => this.endIfDeauthorized(c, result));
       },
     });
     if (!isBlocked) await Promise.race([answering, attempt]);
@@ -2841,9 +2880,7 @@ export class OcppClient {
     if (reservation === 'no') return { ok: false, reason: 'reservation_conflict' };
 
     return this.whileStarting<LocalStartResult>(c, async () => {
-      const preAuthorized = reservation === 'yes'
-        && this.getConfigurationValue('LocalPreAuthorize') === 'true' && this.knowsIdTag(idTag) === true;
-      if (this.connected && !preAuthorized && await this.authorize(idTag) !== 'Accepted') {
+      if (this.connected && !this.isPreAuthorized(c, idTag) && await this.authorize(idTag) !== 'Accepted') {
         return { ok: false, reason: 'authorize_rejected' };
       }
       if (this.reservationAllows(c, idTag) !== 'yes') return { ok: false, reason: 'reservation_conflict' };
@@ -3041,7 +3078,7 @@ export class OcppClient {
 
     this.forgetTransaction(c);
     // OCPP 1.6: after a refused card the cable stays until that card, or one of the same group, is presented
-    if (reason === 'DeAuthorized' && c.ev) c.cableLocked = true;
+    if (reason === 'DeAuthorized' && c.ev && !this.fixedCable) c.cableLocked = true;
     if (!becomesFaulted) {
       c.state = this.takeIdleState(c);
       this.stationState = this.deriveStationState();
@@ -3357,8 +3394,8 @@ export class OcppClient {
     }
     if (payload.connectorId === 0) {
       this.stationState = this.deriveStationState();
-      void this.syncStationStatus();
     }
+    void this.syncStationStatus();
     return { status: scheduled ? 'Scheduled' as const : 'Accepted' as const };
   }
 
@@ -3428,7 +3465,7 @@ export class OcppClient {
 
   public applyUnlockConnector(payload: { connectorId: number }) {
     const c = this.connectors.get(payload.connectorId);
-    if (!c) return { status: 'NotSupported' as const };
+    if (!c || this.fixedCable) return { status: 'NotSupported' as const };
     const fails = this.takeFailure('unlock');
     const wasLocked = c.cableLocked === true;
     c.cableLocked = fails && (wasLocked || c.transactionId != null || c.ev !== undefined);
@@ -3604,6 +3641,7 @@ export class OcppClient {
     if (!hasRoom || (this.anyConnector.reservationId != null && replaced !== this.anyConnector)) return { status: 'Occupied' as const };
     if (replaced) this.endReservation(replaced);
     this.setReservation(this.anyConnector, id, idTag, parentIdTag, expiry);
+    void this.showStationReservation();
     return { status: 'Accepted' as const };
   }
 

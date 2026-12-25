@@ -90,13 +90,10 @@ export class FirmwareManager {
         if (!downloadFails) await this.options.download?.(job.location).catch(() => { downloadFails = true; });
         this.scheduleTransition(schedule.downloadMs, downloadFails ? 'DownloadFailed' : 'Downloaded', async () => {
           if (downloadFails) {
-            await this.options.onStatus('DownloadFailed');
             attemptsRemaining -= 1;
-            if (attemptsRemaining > 0) {
-              this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
-              return;
-            }
-            this.finish();
+            if (attemptsRemaining === 0) this.finish(); // the CSMS may send a new update as soon as it hears this
+            await this.options.onStatus('DownloadFailed');
+            if (attemptsRemaining > 0) this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
             return;
           }
 
@@ -112,20 +109,17 @@ export class FirmwareManager {
             const installFails = fails('install');
             this.scheduleTransition(schedule.installMs, installFails ? 'InstallationFailed' : 'Installed', async () => {
               if (installFails) {
-                await this.options.onStatus('InstallationFailed');
                 attemptsRemaining -= 1;
-                if (attemptsRemaining > 0) {
-                  this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
-                  return;
-                }
-                this.finish();
+                if (attemptsRemaining === 0) this.finish();
+                await this.options.onStatus('InstallationFailed');
+                if (attemptsRemaining > 0) this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
                 return;
               }
 
               this.options.onInstalled(job.version ?? this.options.onVersionResolve(job.location));
               await this.options.reboot?.();
-              await this.options.onStatus('Installed');
               this.finish();
+              await this.options.onStatus('Installed');
             });
           });
         });

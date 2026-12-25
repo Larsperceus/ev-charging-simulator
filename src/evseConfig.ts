@@ -14,6 +14,8 @@ export type EvseConfigEntry = {
   meter?: MeterOptions;
   /** A start waits for a car to be plugged in, for up to ConnectionTimeOut seconds. Default false. */
   requirePlugIn?: boolean;
+  /** The cable is attached to the charger, as with most DC chargers, so UnlockConnector is not supported. Default false. */
+  fixedCable?: boolean;
   /** HTTP Basic Auth on the connection to the CSMS. */
   auth?: AuthOptions;
   boot?: Partial<BootOptions>;
@@ -173,6 +175,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
                 brand: typeof value.brand === 'string' ? value.brand as string : undefined,
                 power: value.power as EvseConfigEntry['power'],
                 ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+                ...(value.fixedCable === true ? { fixedCable: true } : {}),
                 ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
                 ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
                 ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
@@ -201,6 +204,7 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
           brand: typeof value.brand === 'string' ? value.brand : undefined,
           power: value.power,
           ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+          ...(value.fixedCable === true ? { fixedCable: true } : {}),
           ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
           ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
           ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
@@ -262,6 +266,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
               brand: typeof value.brand === 'string' ? value.brand as string : undefined,
               power: value.power as EvseConfigEntry['power'],
               ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+              ...(value.fixedCable === true ? { fixedCable: true } : {}),
               ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
               ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
               ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
@@ -290,6 +295,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
         brand: typeof value.brand === 'string' ? value.brand : undefined,
         power: value.power,
         ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+        ...(value.fixedCable === true ? { fixedCable: true } : {}),
         ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
         ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
         ...(value.meter ? { meter: value.meter as MeterOptions } : {}),

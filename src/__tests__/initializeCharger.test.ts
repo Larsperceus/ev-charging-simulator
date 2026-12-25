@@ -88,7 +88,7 @@ describe('initializeCharger config application', () => {
     expect(second.bootOpts.chargePointModel).toBe('BASE_MODEL');
     expect(second.client.getPower().amps).toBe(32);
     expect(second.client.getPower().volts).toBe(230);
-    expect(second.client.isActionAllowed('ChangeConfiguration')).toBe(false);
+    expect(second.client.isActionAllowed('SetChargingProfile')).toBe(false);
   });
 
   it('updates firmware version after UpdateFirmware flow', async () => {

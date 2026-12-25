@@ -5,7 +5,79 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - Unreleased
+
+### Added
+- `events` in a load test: network loss, power loss or a reboot of part of the chargers, with the time they need to come back in the report and `thresholds.recovery`. Works with both engines.
+- Local authorization list: `SendLocalList` and `GetLocalListVersion`, for starting offline and with `LocalPreAuthorize`. The charger reports `LocalListConflict` when the CSMS contradicts its own list, and `getLocalList()` shows it. Available for the brands `generic` and `alfen`.
+- The security extension of OCPP 1.6 (edition 4), turned on with `security`: renewing the certificate of the charger, managing root certificates, changing `SecurityProfile`, security events, `SignedUpdateFirmware`, `GetLog` and `ExtendedTriggerMessage`. Off by default.
+- `charger.simulate.failNext()`: lets a firmware download, signature check, installation or log upload fail.
+- `charger.simulate.reboot()`: the charger restarts by itself and stops its transactions with reason `Reboot`.
+- `fixedCable: true`: a charger with its own cable, which answers `UnlockConnector` with `NotSupported`.
+- `simulate.powerLoss({ backupPower: true })`: the charger stops its transactions before it goes down.
+- Tests for the test cases for charge points that the Open Charge Alliance publishes for OCPP 1.6 (OCTT, 2026-02).
+- `transferFiles: true`: the charger really downloads firmware, checks its signature, and uploads diagnostics and logs, over HTTP(S). Off by default.
+- `StopTransaction` contains the samples of the transaction (`transactionData`) when the CSMS sets `StopTxnSampledData` or `StopTxnAlignedData`. Both are empty by default.
+- `stopConnector(connectorId, idTag)`: stopping with another card, which only works when both cards have the same `parentIdTag`.
+- Reservations for a group of cards (`parentIdTag`).
+- Reservations for connector 0: any connector, as long as one stays free for the card.
+- All 22 measurands of OCPP 1.6, with `power.factor` and `power.frequency` for reactive power and `Frequency`.
+- `simulate.evExports(kw)`: the car feeds energy back to the grid (V2G). Also `POST /control/simulate/ev-export`.
+- `simulate.failNext('reset')` and `failNext('unlock')`. A reset is tried again up to `ResetRetries` times and then reported as `ResetFailure`; unlocking answers `UnlockFailed`.
+- `UnlockConnectorOnEVSideDisconnect` has an effect: with `false` the connector stays `Finishing` until `stopConnector()` or `UnlockConnector` frees the cable.
+- `MaxEnergyOnInvalidId` and `MinimumStatusDuration`.
+- Configuration keys `MessageTimeout`, `StopTransactionMaxMeterValues`, `SupportedFileTransferProtocols`, `ConnectorPhaseRotation`, `AuthorizationCacheEnabled`, `ReserveConnectorZeroSupported`, `ConnectorSwitch3to1PhaseSupported`, `LightIntensity`, `BlinkRepeat` (the last two can only be read and set), and the maximum length of lists.
+
+### Changed
+These follow OCPP 1.6, OCPP-J and their errata more closely, and may change the outcome of an existing test:
+- After losing only the connection, the charger does not send `BootNotification` again and reports only the statuses that changed. The native engine of the load test does the same.
+- The charger sends one request at a time, and waits `MessageTimeout` (15 seconds) for an answer.
+- A `StartTransaction` that the CSMS cannot process no longer ends the start: the charger charges on and sends it again, and uses `transactionId` -1 when that does not help. `localStart()` then gives a negative id instead of throwing.
+- Invalid requests get the error code that fits, such as `ProtocolError` for a missing field and `PropertyConstraintViolation` for a wrong value, instead of always `FormationViolation`. `SetChargingProfile` for an unknown connector gets `PropertyConstraintViolation`.
+- `AuthorizationKey` is the hexadecimal form of a password of 16 to 20 bytes. Plain text is rejected.
+- `charge()` ends the session now and starts it `minutes` ago, instead of ending it in the future, which a CSMS such as SteVe refuses. After `setClock()` it still starts at that time.
+- `RemoteStartTransaction` is accepted before the charger authorizes the card, instead of rejected when the CSMS refuses it. With `LocalPreAuthorize` a card that the charger knows is not authorized again.
+- The answer to a request goes out before the messages that follow from it, such as a `StatusNotification`.
+- A car that is unplugged during a transaction is reported as `Finishing` right away, no longer as `SuspendedEV` first.
+- A reset no longer reports all connectors as `Unavailable` first.
+- The charger restarts after a firmware update, unless the brand profile says otherwise.
+- `ReserveNow` is answered with `Rejected` by a brand without reservations, instead of an error.
+- With a reservation for connector 0, the last free connector is reported as `Reserved`.
+- `TriggerMessage` for a `BootNotification` is rejected once the charger is accepted.
+- After a refused card (`DeAuthorized`) the cable of a plugged-in car stays locked until that card or one of its group is presented.
+- While new firmware waits for a transaction to end, the other connectors are `Unavailable`.
+- `GetCompositeSchedule` leaves out `startSchedule`, as `scheduleStart` already says it.
+- `UpdateFirmware` accepts `http`, `ftp` and `ftps`, and an older version. Only the Alfen NG9xx profile still refuses to go back. A charger that restarts after an update now does so before it reports `Installed`, and an update waits for running transactions before it installs.
+- `GetDiagnostics` reports `Uploading` first, and `UploadFailed` only after the last retry and only when `simulate.failNext('logUpload')` asked for it. Before, a request with `retries` always reported a failure first.
+- `UnlockConnector` stops the transaction with reason `UnlockCommand`, and answers `NotSupported` for an unknown connector.
+- A soft reset stops transactions with reason `SoftReset`, and a hard reset with `HardReset`.
+- A charger whose `BootNotification` was rejected does not answer the CSMS any more, and one that is waiting for acceptance sends nothing by itself.
+- `MeterValues` that the CSMS cannot process are sent again, as `StartTransaction` and `StopTransaction` were (`TransactionMessageAttempts`). Later transaction messages wait for them.
+- A card that the CSMS refused is remembered, and does not start offline even when `AllowOfflineTxForUnknownId` is `true`.
+- The charger takes over the time of the CSMS (`currentTime`) at boot and with every heartbeat, when it differs by a second or more. It stops doing so after `setClock()` or `fastForward()`.
+- The brands `alfen` and `peblar` have all messages and configuration keys that OCPP 1.6 requires. Before, `peblar` refused `ChangeConfiguration`, `ClearCache`, `DataTransfer` and `UnlockConnector`.
+- An unknown action is answered with `NotImplemented` instead of `NotSupported`.
+
+### Fixed
+- The identity of the charger is escaped in the URL, and an empty payload may be `null`.
+- A request with a message id that is too long or still in use is refused, and an unexpected problem is answered with `InternalError`.
+- The standalone server ignored `meter` in `evse-config.json`.
+- With discovery on, the server answered every SSDP message instead of only searches, so that two simulators in one network could keep sending each other answers.
+- mDNS questions were not answered for a brand profile with capitals in `serviceType` or `instancePrefix`.
+- Clock-aligned `MeterValues` were sometimes sent twice for the same time.
+- `MeterValues` keep their interval when the connection comes back.
+- The CSMS can send a new firmware update as soon as it hears that the previous one failed.
+- A transaction that started offline is reported as `Charging` before it is suspended or stopped because of a refused card.
+- `ReserveNow` with an existing `reservationId` replaces that reservation. Reservations follow the clock of the charger, and end when the connector becomes faulted or unavailable.
+- `UnlockConnector` no longer makes an unavailable connector available, and a connector stays unavailable through a fault.
+- `transactionId` 0 and `reservationId` 0 are accepted.
+- Configuration keys are recognized regardless of upper and lower case, and `HeartbeatInterval` shows the interval that the CSMS gave at boot.
+- `MeterValueSampleInterval` 0 switches the samples off, and a new interval also applies to running transactions.
+- Plugging the car in again continues a transaction that stayed open (`StopTransactionOnEVSideDisconnect` is `false`).
+- `StatusNotification` says `EV side disconnected` when the car is unplugged during a transaction.
+- `getProtocolViolations()` also checks the messages of the security extension.
+- The charger recognizes a card it remembers regardless of upper and lower case.
+- After a `Reset` the charger no longer tries to connect before its restart is over.
 
 ## [1.3.0] - 2026-12-24
 

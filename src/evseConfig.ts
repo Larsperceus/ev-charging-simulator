@@ -14,6 +14,8 @@ export type EvseConfigEntry = {
   meter?: MeterOptions;
   /** A start waits for a car to be plugged in, for up to ConnectionTimeOut seconds. Default false. */
   requirePlugIn?: boolean;
+  /** The cable is attached to the charger, as with most DC chargers, so UnlockConnector is not supported. Default false. */
+  fixedCable?: boolean;
   /** HTTP Basic Auth on the connection to the CSMS. */
   auth?: AuthOptions;
   boot?: Partial<BootOptions>;
@@ -147,85 +149,9 @@ export async function loadEvseConfig(customPath?: string): Promise<{ entries: Ev
       parsed.envs = baseEnvMap;
     }
 
-    const locations = parsed?.locations ?? {};
-    const envs: EnvMap = parsed?.envs ?? {};
-
-    if (Object.keys(envs).length > 0) {
-      const entries: EvseConfigEntry[] = [];
-      for (const [envId, envValue] of Object.entries(envs)) {
-        const envName = typeof envValue?.name === 'string' ? envValue.name : undefined;
-        const companies = envValue?.companies ?? {};
-
-        for (const [companyId, companyValue] of Object.entries(companies)) {
-          const companyName = typeof companyValue?.name === 'string' ? companyValue.name : undefined;
-          const locationsMap = companyValue?.locations ?? {};
-
-          for (const [locationId, locationValue] of Object.entries(locationsMap)) {
-            const locationName = typeof locationValue?.name === 'string' ? locationValue.name : undefined;
-            const evses = locationValue?.evses ?? [];
-
-            for (const value of evses) {
-              if (typeof value.evseId !== 'string' || value.evseId.trim().length === 0) continue;
-              entries.push({
-                evseId: String(value.evseId).trim(),
-                connectors: typeof value.connectors === 'number' ? value.connectors as number : undefined,
-                csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl as string : undefined,
-                brand: typeof value.brand === 'string' ? value.brand as string : undefined,
-                power: value.power as EvseConfigEntry['power'],
-                ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
-                ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
-                ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
-                ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
-                boot: value.boot as EvseConfigEntry['boot'],
-                locationId,
-                location: { id: locationId, name: locationName },
-                company: { id: companyId, name: companyName },
-                environment: { id: envId, name: envName }
-              });
-            }
-          }
-        }
-      }
-
-      return { entries, source: 'hierarchical' };
-    }
-
-    if (Array.isArray(parsed?.evses)) {
-      const entries = parsed.evses
-        .map(value => value as Partial<EvseConfigEntry>)
-        .filter(value => typeof value.evseId === 'string' && value.evseId.trim().length > 0)
-        .map(value => ({
-          evseId: String(value.evseId).trim(),
-          connectors: typeof value.connectors === 'number' ? value.connectors : undefined,
-          csmsUrl: typeof value.csmsUrl === 'string' ? value.csmsUrl : undefined,
-          brand: typeof value.brand === 'string' ? value.brand : undefined,
-          power: value.power,
-          ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
-          ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
-          ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
-          ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
-          boot: value.boot,
-          locationId: typeof value.locationId === 'string' ? value.locationId : undefined,
-          location: typeof value.locationId === 'string' && locations[value.locationId]
-            ? { id: value.locationId, name: locations[value.locationId]?.name }
-            : value.location,
-          company: value.company,
-          environment: value.environment
-        }));
-
-      return { entries, source: 'detailed' };
-    }
-
-    if (Array.isArray(parsed?.evseIds)) {
-      const entries = parsed.evseIds
-        .map(value => String(value).trim())
-        .filter(Boolean)
-        .map(evseId => ({ evseId }));
-      return { entries, source: 'simple' };
-    }
-
-    logger.warn('evse-config.json missing envs, evses or evseIds array; ignoring');
-    return { entries: [], source: 'none' };
+    const result = normalizeEvseConfigObject(parsed);
+    if (result.source === 'none') logger.warn('evse-config.json missing envs, evses or evseIds array; ignoring');
+    return result;
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { entries: [], source: 'none' };
     logger.warn(`Failed to load evse-config.json: ${error instanceof Error ? error.message : String(error)}`);
@@ -262,6 +188,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
               brand: typeof value.brand === 'string' ? value.brand as string : undefined,
               power: value.power as EvseConfigEntry['power'],
               ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+              ...(value.fixedCable === true ? { fixedCable: true } : {}),
               ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
               ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
               ...(value.meter ? { meter: value.meter as MeterOptions } : {}),
@@ -290,6 +217,7 @@ export function normalizeEvseConfigObject(input: unknown): { entries: EvseConfig
         brand: typeof value.brand === 'string' ? value.brand : undefined,
         power: value.power,
         ...(value.requirePlugIn === true ? { requirePlugIn: true } : {}),
+        ...(value.fixedCable === true ? { fixedCable: true } : {}),
         ...(value.auth ? { auth: value.auth as AuthOptions } : {}),
         ...(typeof value.name === 'string' && value.name.trim() ? { name: value.name.trim() } : {}),
         ...(value.meter ? { meter: value.meter as MeterOptions } : {}),

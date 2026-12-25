@@ -1,4 +1,6 @@
 import type { IncomingMessage } from 'node:http';
+import { createServer, type ServerOptions } from 'node:https';
+import type { TLSSocket } from 'node:tls';
 import { afterEach, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Charger, type ChargerProperties } from '../../public.js';
@@ -15,10 +17,10 @@ export function registerCleanup(): void {
   });
 }
 
-/** Starts a CSMS and a charger connected to it. `replies` can be changed during the test. */
+/** Starts a CSMS and a charger connected to it. `replies` can be changed during the test. With `tls` it also listens on a wss address. */
 export async function setup(
-  properties: Partial<ChargerProperties> = {},
-  { replies = {}, connect = true }: { replies?: Record<string, Reply | ((payload: any) => Reply)>; connect?: boolean } = {},
+  properties: Partial<ChargerProperties> | ((secureUrl: string) => Partial<ChargerProperties>) = {},
+  { replies = {}, connect = true, tls }: { replies?: Record<string, Reply | ((payload: any) => Reply)>; connect?: boolean; tls?: ServerOptions } = {},
 ) {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise(resolve => wss.on('listening', resolve));
@@ -61,11 +63,23 @@ export async function setup(
   });
 
   const { port } = wss.address() as { port: number };
+  /** What a wss client showed as its certificate, by connection. */
+  const clientCertificates: string[] = [];
+  const secure = createServer(tls ?? {});
+  if (tls) {
+    secure.on('upgrade', (request, stream, head) => {
+      clientCertificates.push((request.socket as TLSSocket).getPeerCertificate().serialNumber);
+      wss.handleUpgrade(request, stream, head, ws => wss.emit('connection', ws, request));
+    });
+    await new Promise<void>(resolve => secure.listen(0, resolve));
+    cleanups.push(() => { secure.close(); });
+  }
+  const secureUrl = tls ? `wss://localhost:${(secure.address() as { port: number }).port}` : '';
   const charger = new Charger({
     evseId: 'EVSE-T',
     csmsUrl: `ws://localhost:${port}`,
     meter: { startWh: 0, auto: false },
-    ...properties,
+    ...(typeof properties === 'function' ? properties(secureUrl) : properties),
   });
   cleanups.push(() => charger.shutdown());
   (charger.getClient() as any).reconnectInterval = 100;
@@ -78,6 +92,8 @@ export async function setup(
     replies,
     received,
     requests,
+    secure,
+    clientCertificates,
     of,
     pings: () => pings,
     drop: () => socket.terminate(),

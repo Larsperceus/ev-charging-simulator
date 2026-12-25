@@ -29,6 +29,16 @@ export type FirmwareManagerOptions = {
   onStatus: (status: Exclude<FirmwareStatus, 'Idle'>) => Promise<void> | void;
   onInstalled: (version: string) => void;
   onVersionResolve: (location: string) => string;
+  /** Really downloads the file, on top of the time in the schedule. Rejects when that fails. */
+  download?: (location: string) => Promise<unknown>;
+  /** The update is over, installed or not. */
+  onDone?: () => void;
+  /** Runs before installing, e.g. to let transactions end. Answers false to give up. */
+  beforeInstall?: () => Promise<boolean>;
+  /** Restarts the charger with the new version, before it reports Installed. */
+  reboot?: () => Promise<void>;
+  /** Asked once per attempt whether this step has to fail. */
+  shouldFail?: (stage: 'download' | 'install') => boolean;
 };
 
 export class FirmwareManager {
@@ -50,6 +60,10 @@ export class FirmwareManager {
     return this.busy ? this.state : 'Idle';
   }
 
+  public getSchedule(): FirmwareSchedule {
+    return { ...this.schedule };
+  }
+
   public setSchedule(overrides: Partial<FirmwareSchedule>) {
     this.schedule = { ...this.schedule, ...overrides };
   }
@@ -66,43 +80,46 @@ export class FirmwareManager {
       : 0;
     let attemptsRemaining = maxRetries + 1;
 
+    const fails = (stage: 'download' | 'install') => job.failStage === stage || this.options.shouldFail?.(stage) === true;
+
     const runAttempt = () => {
       this.scheduleTransition(0, 'Downloading', async () => {
         await this.options.onStatus('Downloading');
 
-        this.scheduleTransition(schedule.downloadMs, job.failStage === 'download' ? 'DownloadFailed' : 'Downloaded', async () => {
-          if (job.failStage === 'download') {
-            await this.options.onStatus('DownloadFailed');
+        let downloadFails = fails('download');
+        if (!downloadFails) await this.options.download?.(job.location).catch(() => { downloadFails = true; });
+        this.scheduleTransition(schedule.downloadMs, downloadFails ? 'DownloadFailed' : 'Downloaded', async () => {
+          if (downloadFails) {
             attemptsRemaining -= 1;
-            if (attemptsRemaining > 0) {
-              this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
-              return;
-            }
-            this.busy = false;
+            if (attemptsRemaining === 0) this.finish(); // the CSMS may send a new update as soon as it hears this
+            await this.options.onStatus('DownloadFailed');
+            if (attemptsRemaining > 0) this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
             return;
           }
 
           await this.options.onStatus('Downloaded');
+          if (this.options.beforeInstall && !await this.options.beforeInstall()) {
+            this.finish();
+            return;
+          }
 
           this.scheduleTransition(0, 'Installing', async () => {
             await this.options.onStatus('Installing');
 
-            this.scheduleTransition(schedule.installMs, job.failStage === 'install' ? 'InstallationFailed' : 'Installed', async () => {
-              if (job.failStage === 'install') {
-                await this.options.onStatus('InstallationFailed');
+            const installFails = fails('install');
+            this.scheduleTransition(schedule.installMs, installFails ? 'InstallationFailed' : 'Installed', async () => {
+              if (installFails) {
                 attemptsRemaining -= 1;
-                if (attemptsRemaining > 0) {
-                  this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
-                  return;
-                }
-                this.busy = false;
+                if (attemptsRemaining === 0) this.finish();
+                await this.options.onStatus('InstallationFailed');
+                if (attemptsRemaining > 0) this.scheduleTransition(retryIntervalMs, this.state, runAttempt);
                 return;
               }
 
+              this.options.onInstalled(job.version ?? this.options.onVersionResolve(job.location));
+              await this.options.reboot?.();
+              this.finish();
               await this.options.onStatus('Installed');
-              const version = job.version ?? this.options.onVersionResolve(job.location);
-              this.options.onInstalled(version);
-              this.busy = false;
             });
           });
         });
@@ -115,11 +132,16 @@ export class FirmwareManager {
     return true;
   }
 
+  private finish(): void {
+    this.busy = false;
+    this.options.onDone?.();
+  }
+
   private scheduleTransition(delayMs: number, next: FirmwareStatus, fn: () => Promise<void> | void) {
     const timer = setTimeout(async () => {
       this.state = next;
       await fn();
-    }, delayMs);
+    }, Math.min(delayMs, 2 ** 31 - 1)); // a longer timer would go off at once
     this.timers.push(timer);
   }
 

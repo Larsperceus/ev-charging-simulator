@@ -17,11 +17,13 @@ function toHttpDate(value: Date): string {
   return value.toUTCString();
 }
 
-function parseSearchTarget(message: string): string | null {
-  const text = message.toLowerCase();
-  if (!text.includes('m-search * http/1.1')) return null;
+function isSearch(message: string): boolean {
+  return message.toLowerCase().startsWith('m-search * http/1.1');
+}
 
-  const stLine = text
+function parseSearchTarget(message: string): string | null {
+  const stLine = message
+    .toLowerCase()
     .split('\r\n')
     .find(line => line.startsWith('st:'));
 
@@ -104,6 +106,8 @@ export function startAlfenSsdp(params: {
 
   socket.on('message', (buffer, remoteInfo) => {
     const message = buffer.toString('utf8');
+    // Answering an announcement or an answer lets two simulators keep each other busy forever
+    if (!isSearch(message)) return;
     const st = parseSearchTarget(message);
     if (!isSearchForUs(st)) return;
 

@@ -11,7 +11,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function startCsms(overrides: Record<string, () => Reply> = {}) {
+async function startCsms(overrides: Record<string, (payload: any) => Reply> = {}) {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise(resolve => wss.on('listening', resolve));
   const frames: Frame[] = [];
@@ -28,7 +28,7 @@ async function startCsms(overrides: Record<string, () => Reply> = {}) {
       const frame = JSON.parse(raw.toString()) as Frame;
       frames.push(frame);
       if (frame[0] !== 2) return;
-      const reply = overrides[frame[2]]?.() ?? defaults[frame[2]] ?? {};
+      const reply = overrides[frame[2]]?.(frame[3]) ?? defaults[frame[2]] ?? {};
       if (reply === 'close') ws.terminate();
       else if (reply === 'error') ws.send(JSON.stringify([4, frame[1], 'InternalError', 'nope', {}]));
       else ws.send(JSON.stringify([3, frame[1], reply]));
@@ -89,7 +89,7 @@ describe('connect lifecycle', () => {
     await expect(createCharger(csms.url).connect()).rejects.toThrow(/WebSocket closed/);
   });
 
-  it('rejects and refuses transactions when the boot is rejected', async () => {
+  it('stays silent when the boot is rejected', async () => {
     const csms = await startCsms({ BootNotification: () => ({ status: 'Rejected', interval: 60 }) });
     const charger = createCharger(csms.url);
 
@@ -98,7 +98,8 @@ describe('connect lifecycle', () => {
     expect(charger.isConnected()).toBe(false);
     expect(await charger.localStart()).toEqual({ ok: false, reason: 'not_connected' });
     csms.call('rs', 'RemoteStartTransaction', { connectorId: 1, idTag: 'TAG' });
-    await vi.waitFor(() => expect(csms.replyTo('rs')?.[2]).toEqual({ status: 'Rejected' }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(csms.replyTo('rs')).toBeUndefined();
     expect(csms.count('StartTransaction')).toBe(0);
   });
 
@@ -116,19 +117,24 @@ describe('connect lifecycle', () => {
   });
 
   // Vitest fails the run on unhandled rejections, which is what used to kill the process here.
-  it('survives a CSMS error on StartTransaction and frees the connector', async () => {
+  it('charges on after a CSMS error on StartTransaction, and reports it with transactionId -1', async () => {
     let fail = true;
+    const stops: unknown[] = [];
     const csms = await startCsms({
       StartTransaction: () => (fail ? 'error' : { transactionId: 8 }),
+      StopTransaction: payload => { stops.push(payload); return {}; },
     });
     const charger = createCharger(csms.url);
     await charger.connect();
+    charger.getClient().applyChangeConfiguration({ key: 'TransactionMessageAttempts', value: '1' });
 
     csms.call('rs', 'RemoteStartTransaction', { connectorId: 1, idTag: 'TAG' });
     await vi.waitFor(() => {
       expect(csms.count('StartTransaction')).toBe(1);
-      expect(charger.getState()).toBe(ConnectorState.Available);
+      expect(charger.getState()).toBe(ConnectorState.Charging);
     });
+    await charger.stopConnector();
+    expect(stops).toMatchObject([{ transactionId: -1 }]);
 
     fail = false;
     expect(await charger.localStart()).toEqual({ ok: true, transactionId: 8 });

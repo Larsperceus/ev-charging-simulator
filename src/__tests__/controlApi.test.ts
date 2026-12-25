@@ -47,7 +47,9 @@ function createMockClient() {
     applyCancelReservation: () => ({ status: 'Accepted' }),
     applySetChargingProfile: () => ({ status: 'Accepted' }),
     applyClearChargingProfile: () => ({ status: 'Unknown' }),
-    applyGetCompositeSchedule: () => ({ status: 'Accepted' })
+    applyGetCompositeSchedule: () => ({ status: 'Accepted' }),
+    applySendLocalList: () => ({ status: 'Accepted' }),
+    applyGetLocalListVersion: () => ({ listVersion: 3 })
   };
 }
 
@@ -467,6 +469,10 @@ describe('Control API endpoints', () => {
     expect((await post('clear-charging-profile', {})).body.result.status).toBe('Unknown');
     expect((await post('get-composite-schedule', { connectorId: 1, duration: 60 })).status).toBe(200);
     expect((await post('get-composite-schedule', { connectorId: 1 })).status).toBe(400);
+    const list = { listVersion: 3, updateType: 'Full', localAuthorizationList: [{ idTag: 'A', idTagInfo: { status: 'Accepted' } }] };
+    expect((await post('send-local-list', list)).body.result).toEqual({ status: 'Accepted' });
+    expect((await post('send-local-list', { updateType: 'Full' })).status).toBe(400);
+    expect((await post('get-local-list-version', {})).body.result).toEqual({ listVersion: 3 });
     expect((await post('remote-start', { idTag: 'A', chargingProfile: {} })).status).toBe(400);
     expect((await post('remote-start', { idTag: 'A', chargingProfile: csChargingProfiles })).status).toBe(200);
   });

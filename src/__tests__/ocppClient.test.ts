@@ -127,85 +127,18 @@ describe('OcppClient state transitions', () => {
     expect(state.errorCode).toBe('NoError');
   });
 
-  it('reboots after firmware install when profile requires it', async () => {
-    const profile: BrandProfile = {
-      name: 'alfen',
-      allowedActions: [],
-      config: { mode: 'strict', allowedKeys: [] },
-      firmware: { rebootAfterInstall: true },
-      supportedProfiles: ['Core']
-    };
-
-    const client = new OcppClient(
-      'EVSE-FW',
-      {
-        chargeBoxSerialNumber: 'EVSE-FW',
-        chargePointModel: 'MODEL',
-        chargePointSerialNumber: 'EVSE-FW',
-        chargePointVendor: 'VENDOR',
-        firmwareVersion: '1.0.0'
-      },
-      'ws://localhost:0/ocpp1.6',
-      1,
-      profile
-    ) as any;
-
-    let rebooted = false;
-    client.performReboot = async () => { rebooted = true; };
-    client.sendCall = async () => ({ status: 'Accepted' });
-
-    await client.firmwareStatusNotification('Installed');
-    expect(rebooted).toBe(true);
-  });
-
-  it('does not reboot after firmware install when profile forbids it', async () => {
-    const profile: BrandProfile = {
-      name: 'peblar',
-      allowedActions: [],
-      config: { mode: 'strict', allowedKeys: [] },
-      firmware: { rebootAfterInstall: false },
-      supportedProfiles: ['Core']
-    };
-
-    const client = new OcppClient(
-      'EVSE-FW2',
-      {
-        chargeBoxSerialNumber: 'EVSE-FW2',
-        chargePointModel: 'MODEL',
-        chargePointSerialNumber: 'EVSE-FW2',
-        chargePointVendor: 'VENDOR',
-        firmwareVersion: '1.0.0'
-      },
-      'ws://localhost:0/ocpp1.6',
-      1,
-      profile
-    ) as any;
-
-    let rebooted = false;
-    client.performReboot = async () => { rebooted = true; };
-    client.sendCall = async () => ({ status: 'Accepted' });
-
-    await client.firmwareStatusNotification('Installed');
-    expect(rebooted).toBe(false);
-  });
-
   it('rejects pending requests when disconnecting', async () => {
     const client = createClient() as any;
-    const timeout = setTimeout(() => undefined, 10_000);
-    const rejectSpy = vi.fn();
-
-    client.pending.set('req-1', {
-      action: 'Heartbeat',
-      timeout,
-      resolve: vi.fn(),
-      reject: rejectSpy,
-    });
+    delete client.sendCall;
+    client.rawSend = vi.fn();
+    const requests = [client.sendHeartbeat(), client.dataTransfer('Vendor')]; // the second waits for the first
+    const outcomes = Promise.allSettled(requests);
 
     await client.disconnectWs();
 
-    expect(rejectSpy).toHaveBeenCalledTimes(1);
+    expect((await outcomes).map(o => o.status)).toEqual(['rejected', 'rejected']);
+    expect(client.rawSend).toHaveBeenCalledTimes(1);
     expect(client.pending.size).toBe(0);
-    clearTimeout(timeout);
   });
 
   it('schedules reconnect with bounded backoff delay', () => {
@@ -405,7 +338,7 @@ describe('OcppClient state transitions', () => {
     const client = createClient() as any;
 
     const fail = client.applyUnlockConnector({ connectorId: 99 });
-    expect(fail.status).toBe('UnlockFailed');
+    expect(fail.status).toBe('NotSupported');
 
     await client.localStart(1, 'IDTAG');
     const success = client.applyUnlockConnector({ connectorId: 1 });
@@ -418,21 +351,22 @@ describe('OcppClient state transitions', () => {
   it('supports trigger message accepted variants through public API', async () => {
     const client = createClient() as any;
     client.sendHeartbeat = vi.fn(async () => ({ status: 'Accepted' }));
-    client.sendBootNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.sendStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.sendMeterValues = vi.fn(async () => ({ status: 'Accepted' }));
     client.diagnosticsStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
     client.firmwareStatusNotification = vi.fn(async () => ({ status: 'Accepted' }));
 
     expect((await client.applyTriggerMessage({ requestedMessage: 'Heartbeat' })).status).toBe('Accepted');
+    client.connected = false;
     expect((await client.applyTriggerMessage({ requestedMessage: 'BootNotification' })).status).toBe('Accepted');
+    client.connected = true;
+    expect((await client.applyTriggerMessage({ requestedMessage: 'BootNotification' })).status).toBe('Rejected');
     expect((await client.applyTriggerMessage({ requestedMessage: 'StatusNotification', connectorId: 1 })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'MeterValues', connectorId: 1 })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'DiagnosticsStatusNotification' })).status).toBe('Accepted');
     expect((await client.applyTriggerMessage({ requestedMessage: 'FirmwareStatusNotification' })).status).toBe('Accepted');
 
     expect(client.sendHeartbeat).toHaveBeenCalled();
-    expect(client.sendBootNotification).toHaveBeenCalled();
     expect(client.sendStatusNotification).toHaveBeenCalled();
     expect(client.sendMeterValues).toHaveBeenCalled();
     expect(client.diagnosticsStatusNotification).toHaveBeenCalled();
@@ -506,6 +440,8 @@ describe('OcppClient state transitions', () => {
     const invalidUrl = client.applyGetDiagnostics({ location: 'not-a-url' });
     expect(invalidUrl.status).toBe('Rejected');
 
+    await vi.advanceTimersByTimeAsync(300);
+    client.failNext('logUpload', 2);
     const retried = client.applyGetDiagnostics({
       location: 'https://example.com/upload',
       retries: 1,
@@ -513,7 +449,7 @@ describe('OcppClient state transitions', () => {
     });
     expect(retried.status).toBe('Accepted');
 
-    await vi.advanceTimersByTimeAsync(1300);
+    await vi.advanceTimersByTimeAsync(1600);
     const statuses = diagnosticsSpy.mock.calls.map(call => call[0]);
     expect(statuses).toContain('Uploaded');
     expect(statuses).toContain('UploadFailed');

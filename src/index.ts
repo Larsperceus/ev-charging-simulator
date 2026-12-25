@@ -285,7 +285,7 @@ async function initializeCharger() {
     if (connectIndex <= startupPreviewLimit) {
       logger.info(`Connecting EVSE ${entry.evseId} to ${entry.csmsUrl}`);
     }
-    entry.client.connect();
+    void entry.client.connect();
   }
 
   if (clients.size > startupPreviewLimit) {
@@ -333,7 +333,7 @@ function getLanIpv4Addresses(): string[] {
     }
   }
 
-  return [...addresses].sort();
+  return [...addresses].sort((a, b) => a.localeCompare(b));
 }
 
 async function startServer() {
@@ -484,7 +484,7 @@ process.on('SIGINT', async () => {
 });
 
 if (process.env.NODE_ENV !== 'test') {
-  startServer();
+  void startServer();
 }
 
 export { app, initializeCharger, startServer, setTestState, setTestClients, buildClientsFromConfig };

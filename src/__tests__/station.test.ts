@@ -11,7 +11,6 @@ describe('station status (connector 0)', () => {
 
     await t.request('Reset', { type: 'Soft' });
     await vi.waitFor(() => expect(t.statuses()).toEqual([
-      '0:Unavailable', '1:Unavailable', '2:Unavailable',
       '0:Available', '1:Available', '2:Available',
     ]), 3000);
   });

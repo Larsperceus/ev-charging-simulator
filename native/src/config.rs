@@ -1,6 +1,6 @@
 //! The load test and its chargers, in the same JSON format as `loadTest()` of the npm package.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{net::IpAddr, path::Path, time::Duration};
 
@@ -19,6 +19,8 @@ struct RawConfig {
     duration: String,
     #[serde(default)]
     session: Session,
+    #[serde(default)]
+    events: Vec<RawEvent>,
     #[serde(default)]
     thresholds: Thresholds,
     #[serde(default)]
@@ -40,6 +42,52 @@ impl Default for Session {
     }
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum EventKind { NetworkLoss, PowerLoss, Reboot }
+
+impl EventKind {
+    pub fn name(self) -> &'static str {
+        match self { EventKind::NetworkLoss => "networkLoss", EventKind::PowerLoss => "powerLoss", EventKind::Reboot => "reboot" }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEvent {
+    at: String,
+    #[serde(rename = "type")]
+    kind: EventKind,
+    share: Option<f64>,
+    #[serde(rename = "for")]
+    length: Option<String>,
+    spread: Option<String>,
+}
+
+/// Chargers that go away and come back.
+pub struct Event {
+    pub kind: EventKind,
+    /// As in the file, for the report.
+    pub label: String,
+    /// Counted from the moment all chargers have started.
+    pub at: Duration,
+    pub length: Duration,
+    pub spread: Duration,
+    /// How many chargers it affects, out of `total`.
+    pub count: u64,
+    total: u64,
+    offset: u64,
+}
+
+impl Event {
+    /// Exactly `count` chargers, spread over all of them, without a list to remember.
+    pub fn affects(&self, index: usize) -> bool {
+        // A large prime number, so every index ends up in a different place
+        const STEP: u64 = 1_000_000_007;
+        (index as u64 * STEP + self.offset) % self.total < self.count
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Thresholds {
@@ -48,6 +96,7 @@ pub struct Thresholds {
     pub p99: Option<f64>,
     pub errors: Option<f64>,
     pub violations: Option<f64>,
+    pub recovery: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -109,6 +158,8 @@ pub struct Config {
     pub ramp_up: f64,
     pub duration: Duration,
     pub session: Session,
+    /// In order of time, and never two at once.
+    pub events: Vec<Event>,
     pub thresholds: Thresholds,
     pub local_addresses: Vec<IpAddr>,
 }
@@ -120,6 +171,31 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
         * amount.parse::<f64>().unwrap_or(0.0);
     if seconds > 0.0 && seconds.is_finite() { Ok(Duration::from_secs_f64(seconds)) }
     else { Err(format!("Invalid duration \"{text}\". Use for example \"90s\", \"10m\" or \"1h\"")) }
+}
+
+fn plan(raw: Vec<RawEvent>, chargers: usize, duration: Duration) -> Result<Vec<Event>, String> {
+    let mut events = Vec::new();
+    for (i, event) in raw.into_iter().enumerate() {
+        let share = event.share.unwrap_or(1.0);
+        if !(share > 0.0) { return Err(format!("events[{i}].share must be greater than 0")); }
+        if share > 1.0 { return Err(format!("events[{i}].share must be at most 1, which is all chargers")); }
+        events.push(Event {
+            kind: event.kind, at: parse_duration(&event.at)?, label: event.at,
+            length: parse_duration(event.length.as_deref().unwrap_or("5s"))?,
+            spread: event.spread.as_deref().map_or(Ok(Duration::ZERO), parse_duration)?,
+            count: ((share * chargers as f64).round() as u64).max(1),
+            total: chargers as u64, offset: fastrand::u64(..chargers as u64),
+        });
+    }
+    events.sort_by_key(|event| event.at);
+    for (i, event) in events.iter().enumerate() {
+        let (kind, over) = (event.kind.name(), event.at + event.length + event.spread);
+        if over >= duration { return Err(format!("The {kind} at {} must be over before the end of the test", event.label)); }
+        if events.get(i + 1).is_some_and(|next| over > next.at) {
+            return Err(format!("The {kind} at {} is not over when the next event starts", event.label));
+        }
+    }
+    Ok(events)
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -182,6 +258,7 @@ pub fn parse(text: &str, directory: &Path) -> Result<Config, String> {
     if raw.thresholds.violations.is_some() {
         return Err("The native engine does not check OCPP, so it cannot use thresholds.violations. Use the engine \"node\"".into());
     }
+    if raw.thresholds.recovery.is_some() && raw.events.is_empty() { return Err("thresholds.recovery needs events".into()); }
     let ramp_up = raw.ramp_up.unwrap_or(50.0);
     for (name, value) in [("rampUp", ramp_up), ("session.minutes", raw.session.minutes), ("session.meterInterval", raw.session.meter_interval)] {
         if !(value > 0.0) { return Err(format!("{name} must be greater than 0")); }
@@ -195,11 +272,13 @@ pub fn parse(text: &str, directory: &Path) -> Result<Config, String> {
     if let Some(twice) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("\"{}\" occurs more than once", twice[0]));
     }
+    let duration = parse_duration(&raw.duration)?;
     Ok(Config {
+        events: plan(raw.events, chargers.len(), duration)?,
         chargers,
         url: raw.csms_url.or_else(|| std::env::var("CSMS_URL").ok()).unwrap_or_else(|| DEFAULT_URL.into()),
         ramp_up,
-        duration: parse_duration(&raw.duration)?,
+        duration,
         session: raw.session,
         thresholds: raw.thresholds,
         local_addresses: raw.local_addresses,
@@ -224,6 +303,15 @@ mod tests {
     }
 
     #[test]
+    fn an_event_affects_exactly_its_share() {
+        for (chargers, share, expected) in [(10, 0.4, 4), (99_999, 0.2, 20_000), (3, 0.01, 1), (7, 1.0, 7)] {
+            let config = parse_here(&format!(
+                r#"{{"chargers":{chargers},"duration":"1m","events":[{{"at":"1s","type":"reboot","share":{share}}}]}}"#)).unwrap();
+            assert_eq!((0..chargers).filter(|i| config.events[0].affects(*i)).count(), expected);
+        }
+    }
+
+    #[test]
     fn refuses_what_would_silently_do_nothing() {
         for (text, expected) in [
             (r#"{"chargers":1,"duration":"1s","treshold":{}}"#, "treshold"),
@@ -232,6 +320,11 @@ mod tests {
             (r#"{"chargers":1,"duration":"1s","thresholds":{"violations":0}}"#, "violations"),
             (r#"{"chargers":["A","A"],"duration":"1s"}"#, "more than once"),
             (r#"{"chargers":[{"evseId":"A","tls":{}}],"duration":"1s"}"#, "tls"),
+            (r#"{"chargers":1,"duration":"1s","thresholds":{"recovery":1}}"#, "needs events"),
+            (r#"{"chargers":1,"duration":"1s","events":[{"at":"1ms","type":"fire"}]}"#, "networkLoss"),
+            (r#"{"chargers":1,"duration":"1s","events":[{"at":"1ms","type":"reboot","share":20}]}"#, "at most 1"),
+            (r#"{"chargers":1,"duration":"1s","events":[{"at":"1ms","type":"reboot"}]}"#, "The reboot at 1ms must be over before the end"),
+            (r#"{"chargers":1,"duration":"1s","events":[{"at":"2ms","type":"reboot","for":"1ms"},{"at":"1ms","type":"powerLoss","for":"5ms"}]}"#, "The powerLoss at 1ms is not over"),
             (r#"{"chargers":0,"duration":"1s"}"#, "at least 1"),
         ] {
             let error = parse_here(text).err().unwrap();

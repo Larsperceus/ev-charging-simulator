@@ -204,7 +204,7 @@ describe('metering', () => {
 
   it('refuses unsupported measurands and invalid values', async () => {
     const t = await setup();
-    expect((await t.request('ChangeConfiguration', { key: 'MeterValuesSampledData', value: 'Frequency' }))[2]).toEqual({ status: 'Rejected' });
+    expect((await t.request('ChangeConfiguration', { key: 'MeterValuesSampledData', value: 'Humidity' }))[2]).toEqual({ status: 'Rejected' });
     expect(() => t.charger.setMeterValue(-1)).toThrow(RangeError);
     expect(() => t.charger.setSoC(101)).toThrow(RangeError);
     await expect(t.charger.fastForward(10)).rejects.toThrow('transaction_not_found');

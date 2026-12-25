@@ -1,6 +1,6 @@
 //! One charger: the same messages in the same order as the simulator of the npm package.
 
-use crate::{config::{ChargerConfig, Session}, connection::{self, Socket, Target, Tls}, metrics::Metrics};
+use crate::{config::{ChargerConfig, Event, EventKind, Session}, connection::{self, Socket, Target, Tls}, metrics::Metrics};
 use serde::{de::{IgnoredAny, SeqAccess, Visitor}, Deserialize, Deserializer};
 use serde_json::{json, value::RawValue};
 use std::{
@@ -27,6 +27,9 @@ pub struct Shared {
     pub tls: Tls,
     pub metrics: Metrics,
     pub next_tag: AtomicUsize,
+    pub events: Vec<Event>,
+    /// When all chargers have started. The events count from here.
+    pub started: Instant,
     /// No new sessions from here on, and nothing sent later is measured.
     pub end: Instant,
     /// The latest moment to stop the last sessions.
@@ -37,10 +40,24 @@ enum Phase {
     Idle { until: Instant },
     Starting,
     Charging { transaction: i64, stop_at: Instant, meter_at: Instant },
-    Stopping { transaction: i64, meter_stop: i64, problem: Option<&'static str> },
+    Stopping { transaction: i64, meter_stop: i64, ending: Ending },
 }
 
-struct Connector { phase: Phase, wh: f64, since: Instant, meter_waiting: bool, tag: usize }
+/// Why a transaction stops. Only the first counts as a completed session, and an event is nobody's fault.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending { Finished, Refused, PowerLoss, Reboot }
+
+impl Ending {
+    fn reason(self) -> &'static str {
+        match self { Ending::Finished => "Local", Ending::Refused => "DeAuthorized", Ending::PowerLoss => "PowerLoss", Ending::Reboot => "Reboot" }
+    }
+    fn is_cut_off(self) -> bool { matches!(self, Ending::PowerLoss | Ending::Reboot) }
+}
+
+/// How a conversation with the CSMS ends, other than by a problem.
+enum Leaving { Done, Cut, Restarting }
+
+struct Connector { phase: Phase, wh: f64, since: Instant, meter_waiting: bool, tag: usize, reported: &'static str }
 
 #[derive(Clone, Copy)]
 enum Step { Boot, Heartbeat, Authorize, Status(&'static str), Start, Meter, LastMeter, Stop }
@@ -72,11 +89,20 @@ struct Charger<'a> {
     queue: VecDeque<Request>,
     waiting: Option<(u32, Request, Instant)>,
     last_id: u32,
+    /// The CSMS accepted it since its last start, so after losing only the connection it does not boot again.
+    accepted: bool,
+    /// Accepted, and connected.
     booted: bool,
     boot_at: Option<Instant>,
     heartbeat: Option<(Instant, Duration)>,
     /// None once the first connection has been counted.
     connecting_since: Option<Instant>,
+    index: usize,
+    next_event: usize,
+    /// The event it is stopping its transactions for.
+    rebooting: Option<usize>,
+    /// The event it has to come back from, and from when on it may.
+    outage: Option<(usize, Instant)>,
 }
 
 /// Without a list on the heap, as this is read for every message.
@@ -105,16 +131,22 @@ fn seconds(value: f64) -> Duration { Duration::from_secs_f64(value) }
 pub async fn run(index: usize, config: ChargerConfig, shared: &Shared) {
     let now = Instant::now();
     let connectors = (0..config.connectors).map(|_| Connector {
-        phase: Phase::Idle { until: now }, wh: fastrand::u32(1_000..100_000).into(), since: now, meter_waiting: false,
+        phase: Phase::Idle { until: now }, wh: fastrand::u32(1_000..100_000).into(), since: now, meter_waiting: false, reported: "",
         tag: shared.next_tag.fetch_add(1, Relaxed),
     }).collect();
     let mut charger = Charger {
         config, shared, connectors, queue: VecDeque::new(), waiting: None, last_id: 0,
-        booted: false, boot_at: None, heartbeat: None, connecting_since: Some(now),
+        accepted: false, booted: false, boot_at: None, heartbeat: None, connecting_since: Some(now),
+        index, next_event: 0, rebooting: None, outage: None,
     };
     let local = (!shared.local_addresses.is_empty()).then(|| shared.local_addresses[index % shared.local_addresses.len()]);
     let mut attempt = 0;
     loop {
+        if let Some(event) = charger.due_event(Instant::now()) {
+            charger.cut_off(event);
+            attempt = 0;
+        }
+        if let Some((_, back)) = charger.outage { sleep_until(back).await; }
         // After the end, only come back to stop what is still charging
         let until = if charger.has_transaction() { shared.finish } else { shared.end };
         let url = charger.config.url.as_deref().unwrap_or(&shared.url);
@@ -129,7 +161,13 @@ pub async fn run(index: usize, config: ChargerConfig, shared: &Shared) {
                 let result = charger.talk(&mut socket).await;
                 shared.metrics.offline();
                 match result {
-                    Ok(()) => { let _ = tokio::time::timeout(AFTER_FAILURE, socket.close()).await; return; }
+                    Ok(Leaving::Cut) => { connection::cut(socket); attempt = 0; continue; }
+                    Ok(leaving) => {
+                        let _ = tokio::time::timeout(AFTER_FAILURE, socket.close()).await;
+                        if let Leaving::Done = leaving { return; }
+                        attempt = 0;
+                        continue;
+                    }
                     Err(problem) => charger.dropped(&problem),
                 }
                 if charger.booted { attempt = 0; }
@@ -150,6 +188,49 @@ impl Charger<'_> {
         self.connectors.iter().any(|c| matches!(c.phase, Phase::Charging { .. } | Phase::Stopping { .. }))
     }
 
+    /// The event that starts now for this charger, if any.
+    fn due_event(&mut self, now: Instant) -> Option<usize> {
+        let i = self.coming_event()?;
+        if now < self.shared.started + self.shared.events[i].at { return None; }
+        self.next_event = i + 1;
+        Some(i)
+    }
+
+    fn coming_event(&mut self) -> Option<usize> {
+        let events = &self.shared.events;
+        while !events.get(self.next_event)?.affects(self.index) { self.next_event += 1; }
+        Some(self.next_event)
+    }
+
+    fn go_away(&mut self, event: usize) {
+        let Event { length, spread, .. } = self.shared.events[event];
+        self.outage = Some((event, Instant::now() + length + spread.mul_f64(fastrand::f64())));
+    }
+
+    /// The connection is gone at once, and whatever was waiting for an answer with it.
+    fn cut_off(&mut self, event: usize) {
+        let now = Instant::now();
+        let ending = match self.shared.events[event].kind {
+            EventKind::NetworkLoss => None, EventKind::PowerLoss => Some(Ending::PowerLoss), EventKind::Reboot => Some(Ending::Reboot),
+        };
+        self.waiting = None;
+        self.queue.clear();
+        if ending.is_some() { self.accepted = false; }
+        for connector in &mut self.connectors {
+            connector.meter_waiting = false;
+            match (&connector.phase, ending) {
+                (Phase::Starting, _) => connector.phase = Phase::Idle { until: now },
+                (Phase::Charging { transaction, .. }, Some(ending)) => {
+                    let transaction = *transaction;
+                    connector.wh += self.config.watts * (now - connector.since).as_secs_f64() / 3600.0;
+                    connector.phase = Phase::Stopping { transaction, meter_stop: connector.wh as i64, ending };
+                }
+                _ => {}
+            }
+        }
+        self.go_away(event);
+    }
+
     fn connection_failed(&mut self, problem: &str) {
         match self.connecting_since.take() {
             Some(start) => self.shared.metrics.connection(start.elapsed().as_secs_f64() * 1e3, Some(problem)),
@@ -163,6 +244,7 @@ impl Charger<'_> {
         else if Instant::now() < self.shared.end { self.shared.metrics.error(format!("connection dropped: {problem}")); }
         self.measured(Some("connection lost before the answer"));
         self.queue.clear();
+        if let Some(event) = self.rebooting.take() { return self.cut_off(event); }
         let until = Instant::now() + AFTER_FAILURE;
         for connector in &mut self.connectors {
             connector.meter_waiting = false;
@@ -182,16 +264,24 @@ impl Charger<'_> {
     }
 
     /// Until everything is done (Ok) or the connection drops (Err).
-    async fn talk(&mut self, socket: &mut Socket) -> Result<(), String> {
+    async fn talk(&mut self, socket: &mut Socket) -> Result<Leaving, String> {
         self.booted = false;
-        self.heartbeat = None;
         self.boot_at = None;
-        self.queue.push_back((0, Step::Boot));
+        if self.accepted { self.online(Instant::now()); } else { self.heartbeat = None; self.queue.push_back((0, Step::Boot)); }
         // One timer for everything. It may go off too early, but setting it again for every message costs more.
         let mut timer = pin!(sleep_until(Instant::now()));
         let mut answers = Vec::new();
         loop {
             let now = Instant::now();
+            if self.rebooting.is_none() {
+                if let Some(event) = self.due_event(now) {
+                    if self.shared.events[event].kind != EventKind::Reboot || !self.booted {
+                        self.cut_off(event);
+                        return Ok(Leaving::Cut);
+                    }
+                    self.rebooting = Some(event);
+                }
+            }
             let next = self.plan(now);
             if next < timer.deadline() || timer.deadline() <= now { timer.as_mut().reset(next); }
             if self.waiting.is_none() {
@@ -204,8 +294,14 @@ impl Charger<'_> {
                 }
             }
             if self.waiting.is_none() {
+                if let Some(event) = self.rebooting.filter(|_| !self.has_transaction()) {
+                    self.rebooting = None;
+                    self.accepted = false;
+                    self.go_away(event);
+                    return Ok(Leaving::Restarting);
+                }
                 let done = if self.booted { self.connectors.iter().all(|c| matches!(c.phase, Phase::Idle { .. })) } else { !self.has_transaction() };
-                if now >= self.shared.end && done { return Ok(()); }
+                if now >= self.shared.end && done { return Ok(Leaving::Done); }
             }
             tokio::select! {
                 biased;
@@ -232,6 +328,7 @@ impl Charger<'_> {
         if let Some(at) = self.boot_at {
             if now >= at { self.boot_at = None; self.queue.push_back((0, Step::Boot)); } else { next = next.min(at); }
         }
+        if let Some(i) = self.coming_event() { next = next.min((self.shared.started + self.shared.events[i].at).max(now)); }
         if !self.booted { return next; }
         if let Some((at, interval)) = &mut self.heartbeat {
             if now >= *at && now < end { *at = now + *interval; self.queue.push_back((0, Step::Heartbeat)); }
@@ -240,17 +337,17 @@ impl Charger<'_> {
         for (i, connector) in self.connectors.iter_mut().enumerate() {
             let id = i + 1;
             match &mut connector.phase {
-                Phase::Idle { until } if now < end => {
+                Phase::Idle { until } if now < end && self.rebooting.is_none() => {
                     if now >= *until {
                         connector.phase = Phase::Starting;
                         self.queue.push_back((id, Step::Authorize));
                     } else { next = next.min(*until); }
                 }
                 Phase::Charging { transaction, stop_at, meter_at } => {
-                    if now >= (*stop_at).min(end) {
+                    if now >= (*stop_at).min(end) || self.rebooting.is_some() {
                         let transaction = *transaction;
                         connector.wh += self.config.watts * (now - connector.since).as_secs_f64() / 3600.0;
-                        connector.phase = Phase::Stopping { transaction, meter_stop: connector.wh as i64, problem: None };
+                        connector.phase = Phase::Stopping { transaction, meter_stop: connector.wh as i64, ending: if self.rebooting.is_some() { Ending::Reboot } else { Ending::Finished } };
                         self.queue.extend([Step::Status("Finishing"), Step::LastMeter, Step::Stop].map(|step| (id, step)));
                         continue;
                     }
@@ -295,10 +392,10 @@ impl Charger<'_> {
         };
         let tags = &self.shared.session.id_tags;
         let tag = if tags.is_empty() { DEFAULT_TAG } else { &tags[connector.tag % tags.len()] };
-        let (transaction, stopped, problem) = match connector.phase {
-            Phase::Charging { transaction, .. } => (transaction, None, None),
-            Phase::Stopping { transaction, meter_stop, problem } => (transaction, Some(meter_stop), problem),
-            _ => (0, None, None),
+        let (transaction, stopped, ending) = match connector.phase {
+            Phase::Charging { transaction, .. } => (transaction, None, Ending::Finished),
+            Phase::Stopping { transaction, meter_stop, ending } => (transaction, Some(meter_stop), ending),
+            _ => (0, None, Ending::Finished),
         };
         match step {
             Step::Authorize => {
@@ -312,7 +409,7 @@ impl Charger<'_> {
                 out.write_all(b"}")
             }
             Step::Stop => {
-                let reason = if problem.is_some() { "DeAuthorized" } else { "Local" };
+                let reason = ending.reason();
                 write!(out, r#"{{"transactionId":{transaction},"meterStop":{},"timestamp":"{time}","reason":"{reason}","idTag":"#, stopped.unwrap_or(connector.wh as i64))?;
                 serde_json::to_writer(&mut *out, tag)?;
                 out.write_all(b"}")
@@ -361,6 +458,7 @@ impl Charger<'_> {
         let now = Instant::now();
         if let Step::Boot = step { return self.boot_answered(now, answer.unwrap_or_default()); }
         if id == 0 { return; }
+        if let (Step::Status(status), true) = (step, answer.is_some()) { self.connectors[id - 1].reported = status; }
         let metrics = &self.shared.metrics;
         let connector = &mut self.connectors[id - 1];
         let failed = Phase::Idle { until: now + AFTER_FAILURE };
@@ -390,15 +488,17 @@ impl Charger<'_> {
                     self.queue.push_back((id, Step::Status("Charging")));
                 } else {
                     // The transaction exists in the CSMS, so it has to be stopped as well
-                    connector.phase = Phase::Stopping { transaction, meter_stop: connector.wh as i64, problem: Some("card refused by StartTransaction") };
+                    connector.phase = Phase::Stopping { transaction, meter_stop: connector.wh as i64, ending: Ending::Refused };
                     self.queue.push_back((id, Step::Stop));
                 }
             }
             (Step::Stop, answer) => {
-                let problem = match connector.phase { Phase::Stopping { problem, .. } => problem, _ => None };
-                metrics.session(problem.or(if answer.is_none() { Some("StopTransaction failed") } else { None }));
-                let pause = seconds(self.shared.session.pause * (0.5 + fastrand::f64()));
-                connector.phase = if problem.is_some() || answer.is_none() { failed } else { Phase::Idle { until: now + pause } };
+                let ending = match connector.phase { Phase::Stopping { ending, .. } => ending, _ => Ending::Finished };
+                let problem = if ending == Ending::Refused { Some("card refused by StartTransaction") }
+                    else if answer.is_none() { Some("StopTransaction failed") } else { None };
+                if problem.is_some() || !ending.is_cut_off() { metrics.session(problem); }
+                let pause = if ending.is_cut_off() { Duration::ZERO } else { seconds(self.shared.session.pause * (0.5 + fastrand::f64())) };
+                connector.phase = if problem.is_some() { failed } else { Phase::Idle { until: now + pause } };
                 self.queue.push_back((id, Step::Status("Available")));
             }
             _ => {}
@@ -411,20 +511,29 @@ impl Charger<'_> {
             self.boot_at = Some(now + Duration::from_secs(if answer.interval == 0 { 30 } else { answer.interval }));
             return;
         }
-        if let Some(start) = self.connecting_since.take() { self.shared.metrics.connection(start.elapsed().as_secs_f64() * 1e3, None); }
-        self.booted = true;
-        self.heartbeat = (answer.interval > 0).then(|| {
-            let interval = Duration::from_secs(answer.interval);
-            (now + interval, interval)
-        });
+        self.heartbeat = (answer.interval > 0).then(|| (now, Duration::from_secs(answer.interval)));
+        self.accepted = true;
+        for connector in &mut self.connectors { connector.reported = ""; }
         self.queue.push_back((0, Step::Status("Available")));
+        self.online(now);
+    }
+
+    /// Tells the CSMS what it does not know yet.
+    fn online(&mut self, now: Instant) {
+        if let Some(start) = self.connecting_since.take() { self.shared.metrics.connection(start.elapsed().as_secs_f64() * 1e3, None); }
+        if let Some((event, back)) = self.outage.take().filter(|_| now < self.shared.end) { self.shared.metrics.recovery(event, back.elapsed().as_secs_f64() * 1e3); }
+        self.booted = true;
+        if let Some((at, interval)) = &mut self.heartbeat { *at = now + *interval; }
         for (i, connector) in self.connectors.iter().enumerate() {
             let id = i + 1;
-            match connector.phase {
-                Phase::Charging { .. } => self.queue.push_back((id, Step::Status("Charging"))),
-                Phase::Stopping { .. } => self.queue.extend([(id, Step::Status("Finishing")), (id, Step::Stop)]),
-                _ => self.queue.push_back((id, Step::Status("Available"))),
-            }
+            let status = match connector.phase {
+                Phase::Charging { .. } => "Charging",
+                Phase::Stopping { ending, .. } if ending.is_cut_off() => connector.reported,
+                Phase::Stopping { .. } => "Finishing",
+                _ => "Available",
+            };
+            if status != connector.reported { self.queue.push_back((id, Step::Status(status))); }
+            if let Phase::Stopping { .. } = connector.phase { self.queue.push_back((id, Step::Stop)); }
         }
     }
 }

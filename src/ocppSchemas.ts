@@ -1,4 +1,5 @@
 import AjvModule from 'ajv';
+import { refusalOf, refuseRequest, type Refusal } from './ocppCompliance.js';
 import type { JSONSchemaType, Options as AjvOptions, ValidateFunction } from 'ajv';
 
 type AjvCompiler = { compile(schema: unknown): ValidateFunction };
@@ -202,14 +203,15 @@ const triggerMessageSchema: JSONSchemaType<TriggerMessage> = {
   additionalProperties: true
 };
 
-type ReserveNow = { connectorId: number; expiryDate: string; idTag: string; reservationId: number };
+type ReserveNow = { connectorId: number; expiryDate: string; idTag: string; reservationId: number; parentIdTag?: string };
 const reserveNowSchema: JSONSchemaType<ReserveNow> = {
   type: 'object',
   properties: {
-    connectorId: { type: 'integer', minimum: 1 },
+    connectorId: { type: 'integer', minimum: 0 },
     expiryDate: { type: 'string', minLength: 1 },
     idTag: { type: 'string', minLength: 1 },
-    reservationId: { type: 'integer' }
+    reservationId: { type: 'integer' },
+    parentIdTag: { type: 'string', nullable: true }
   },
   required: ['connectorId', 'expiryDate', 'idTag', 'reservationId'],
   additionalProperties: true
@@ -224,6 +226,30 @@ const cancelReservationSchema: JSONSchemaType<CancelReservation> = {
   required: ['reservationId'],
   additionalProperties: true
 };
+
+const sendLocalListSchema = {
+  type: 'object',
+  properties: {
+    listVersion: { type: 'integer' },
+    updateType: { type: 'string', enum: ['Differential', 'Full'] },
+    localAuthorizationList: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          idTag: { type: 'string', minLength: 1 },
+          idTagInfo: {
+            type: 'object',
+            properties: { status: { type: 'string', enum: ['Accepted', 'Blocked', 'Expired', 'Invalid', 'ConcurrentTx'] }, expiryDate: { type: 'string' } },
+            required: ['status']
+          }
+        },
+        required: ['idTag']
+      }
+    }
+  },
+  required: ['listVersion', 'updateType']
+} as const;
 
 const validators = {
   ChangeAvailability: ajv.compile(changeAvailabilitySchema),
@@ -241,20 +267,15 @@ const validators = {
   CancelReservation: ajv.compile(cancelReservationSchema),
   SetChargingProfile: ajv.compile(setChargingProfileSchema),
   ClearChargingProfile: ajv.compile(clearChargingProfileSchema),
-  GetCompositeSchedule: ajv.compile(getCompositeScheduleSchema)
+  GetCompositeSchedule: ajv.compile(getCompositeScheduleSchema),
+  SendLocalList: ajv.compile(sendLocalListSchema)
 } as const;
 
-type ValidationResult = { valid: true } | { valid: false; message: string };
+type ValidationResult = { valid: true } | ({ valid: false } & Refusal);
 
+/** Whether the charger can handle this request of the CSMS. */
 export function validateCsCall(action: string, payload: unknown): ValidationResult {
   const validator = (validators as Record<string, ValidateFunction>)[action];
-  if (!validator) return { valid: true };
-
-  const ok = validator(payload);
-  if (ok) return { valid: true };
-
-  const message = validator.errors?.[0]?.message
-    ? `${action} ${validator.errors[0].message}`
-    : `${action} payload invalid`;
-  return { valid: false, message };
+  const refusal = refuseRequest(action, payload) ?? (validator && !validator(payload) ? refusalOf(validator.errors) : null);
+  return refusal ? { valid: false, ...refusal } : { valid: true };
 }

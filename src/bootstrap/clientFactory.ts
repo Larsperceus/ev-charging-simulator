@@ -28,7 +28,11 @@ export function buildClientsFromConfig(params: {
     if (entry.power) {
       client.configurePower(entry.power);
     }
+    if (entry.meter) {
+      client.configureMeter(entry.meter);
+    }
     client.requirePlugIn = entry.requirePlugIn === true;
+    client.fixedCable = entry.fixedCable === true;
     const password = process.env.CSMS_PASSWORD;
     client.auth = entry.auth ?? (password ? { password } : null);
 

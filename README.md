@@ -51,7 +51,9 @@ type ChargerProperties = {
   meter?: MeterOptions;     // see "Predictable metering"
   auth?: { password: string; username?: string }; // see "Security"
   tls?: { ca?; cert?; key?; rejectUnauthorized? }; // see "Security"
+  security?: boolean | SecurityOptions;            // see "Security extension"
   requirePlugIn?: boolean;  // a start waits for plugIn(), see "Starting without a car"
+  fixedCable?: boolean;     // the cable is attached to the charger, as with most DC chargers: UnlockConnector answers NotSupported
 };
 
 type ChargerOptions = {
@@ -152,16 +154,17 @@ if (!result.ok) {
 }
 ```
 
-#### `stopConnector(connectorId?: number): Promise<LocalStopResult>`
+#### `stopConnector(connectorId?: number, idTag?: string): Promise<LocalStopResult>`
 
 Sends `StopTransaction` and transitions the connector back to `Available`.
 
 - `connectorId` defaults to `1`
+- `idTag` is the card used to stop, by default the one that started. Another card is only accepted when the CSMS gave both the same `parentIdTag`
 
 ```typescript
 type LocalStopResult =
   | { ok: true }
-  | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' };
+  | { ok: false; reason: 'connector_not_found' | 'no_active_transaction' | 'authorize_rejected' };
 ```
 
 #### `charge(options?): Promise<{ transactionId, energyWh }>`
@@ -172,7 +175,11 @@ A whole session in one call: start, charge for `minutes` (default 30, without wa
 await charger.charge({ idTag: 'RFID-001', minutes: 60, ev: { soc: 20, targetSoc: 80 } });
 ```
 
-With `ev` the car is plugged in first and unplugged afterwards. `stop: false` leaves the session running. Also takes a `connectorId`. It uses [`fastForward()`](#predictable-metering), which moves the clock of the charger ahead for all its connectors.
+With `ev` the car is plugged in first and unplugged afterwards. `stop: false` leaves the session running. Also takes a `connectorId`. It uses [`fastForward()`](#predictable-metering), which applies to all connectors of the charger.
+
+The session ends now and started `minutes` ago, because a CSMS may refuse times in the future. A charging profile that starts now therefore has no effect on it. If you used `setClock()`, or another connector is charging, the session starts at the time of the charger instead.
+
+With `stop: false`, a CSMS that sorts statuses by their time may keep showing the connector as `Available`, because the charger reported that after the start of the session. Use `setClock()` before `connect()` to prevent it.
 
 #### `getPower(connectorId?: number): { amps: number; volts: number; phases: 1 | 3; watts: number }`
 
@@ -385,13 +392,35 @@ expect(charger.getProtocolViolations()).toEqual([]);
 // [{ kind: 'answer', action: 'BootNotification', problem: 'currentTime is missing', payload, ts }]
 ```
 
-In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions outside OCPP 1.6, such as vendor extensions and the security extension, are not checked.
+In Playwright, `withChargers(base, chargers, { strict: true })` does this after every test. Actions of a vendor's own are not checked.
+
+### What is supported
+
+All 28 messages of OCPP 1.6, all measurands and all configuration keys of the specification, with the corrections of the errata (OCPP 1.6 v4.0 and OCPP-J 1.6). The [test suite](src/__tests__/octt.test.ts) follows the test cases for charge points that the Open Charge Alliance publishes for its own test tool (OCTT, 2026-02). The simulator has not been certified.
+
+Some rules that are easy to overlook in a test:
+
+- The charger sends one request at a time. If the CSMS does not answer, the next one waits for `MessageTimeout` (15 seconds).
+- After losing only the connection it does not send `BootNotification` again, and reports only the statuses that changed. After a restart or power loss it boots.
+- If the CSMS cannot process `StartTransaction`, charging goes on and the message is sent again. After the last attempt, messages about that transaction have `transactionId` -1.
+- `RemoteStartTransaction` is answered with `Accepted` before the charger asks the CSMS about the card. If the CSMS refuses the card, no transaction follows.
+- `TriggerMessage` for a `BootNotification` is rejected once the charger is accepted.
+- After a refused card the cable stays locked until `stopConnector()` with that card or one of its group, or `UnlockConnector`. This only plays a role with `plugIn()`.
+
+Different from a real charger:
+
+- Firmware is not downloaded and diagnostics and logs are not uploaded; only the messages about it are sent. With `transferFiles: true` the charger really does so, over HTTP and HTTPS (`GET` and `PUT`) but not FTP. It then opens every address that the CSMS gives, so only turn it on for a CSMS you trust.
+- `Unavailable`, the local list and changed settings survive a simulated reboot, but not a restart of the Node.js process.
+- `LightIntensity` and `BlinkRepeat` can be set, but there is no light.
+- The native engine of the load test only starts, meters and stops transactions, and refuses requests of the CSMS.
 
 ### Incidents
 
 ```typescript
 await charger.simulate.powerLoss({ forMs: 10_000 });          // reports StopTransaction (PowerLoss) after booting
+await charger.simulate.powerLoss({ forMs: 10_000, backupPower: true }); // stops its transactions before it goes down
 await charger.simulate.networkLoss({ forMs: 10_000 });        // charging continues
+await charger.simulate.reboot({ forMs: 10_000 });             // StopTransaction (Reboot) first, then restarts
 await charger.simulate.overheating();                         // HighTemperature, Faulted, transaction ends
 await charger.simulate.overheating({ reduceToAmps: 6 });      // HighTemperature, keeps charging slower
 await charger.simulate.fault('GroundFailure', { connectorId: 2, info: 'RCD tripped', recoverAfterMs: 5_000 });
@@ -399,12 +428,14 @@ await charger.simulate.emergencyStop();
 await charger.simulate.clearFault();
 await charger.simulate.evPauses();                            // SuspendedEV
 await charger.simulate.evResumes();
+await charger.simulate.evExports(5);                          // feeds back 5 kW (V2G); 0 lets it charge again
 await charger.simulate.evDisconnects();                       // StopTransaction (EVDisconnected)
 await charger.simulate.phaseLoss('L2');                       // three-phase: UnderVoltage, continues on L1 and L3
 await charger.simulate.overheating({ rampMs: 10_000 });       // Temperature climbs in MeterValues, then faults
+charger.simulate.failNext('firmwareDownload', 2);             // the next 2 fail; also 'firmwareInstall', 'logUpload', 'reset' and 'unlock'
 ```
 
-`powerLoss()` and `networkLoss()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
+`powerLoss()`, `networkLoss()` and `reboot()` resolve when the charger is back online. Do not await them if you want to assert something during the outage. See [Working offline](#working-offline) for what happens to transactions in the meantime. `fault()` accepts every OCPP 1.6 error code. Use `connectorId: 0` for a fault of the station itself, which makes all connectors unusable.
 
 The standalone server offers the same scenarios:
 
@@ -412,7 +443,7 @@ The standalone server offers the same scenarios:
 curl -X POST localhost:3000/control/simulate/power-loss -H 'content-type: application/json' -d '{"forMs": 10000}'
 ```
 
-Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `phase-loss`.
+Scenarios: `power-loss`, `network-loss`, `overheating`, `fault`, `emergency-stop`, `clear-fault`, `ev-disconnect`, `ev-pause`, `ev-resume`, `ev-export`, `phase-loss`.
 
 ### Security
 
@@ -427,8 +458,51 @@ new Charger({
 
 - `auth` sends HTTP Basic Auth (OCPP security profiles 1 and 2). If the CSMS refuses it, `connect()` rejects with the HTTP status.
 - Add `cert` and `key` to `tls` for a client certificate (security profile 3).
-- When the CSMS changes `AuthorizationKey` (16 to 40 characters), the charger reconnects with the new password. The key cannot be read back, but it is visible in `messages()` and the traffic log.
+- When the CSMS changes `AuthorizationKey`, the charger reconnects with the new password. The value is hexadecimal, 32 to 40 characters for a password of 16 to 20 bytes; anything else is rejected. The key cannot be read back, but it is visible in `messages()` and the traffic log.
 - The standalone server uses `auth` from `evse-config.json`, or else the environment variable `CSMS_PASSWORD` for all chargers. Set `NODE_EXTRA_CA_CERTS` for a private CA.
+
+### Security extension
+
+OCPP 1.6 has an official extension ("Improved security for OCPP 1.6-J") with certificates, security events, signed firmware and logs. Turn it on per charger:
+
+```typescript
+const charger = new Charger({
+  evseId: 'EV-001',
+  csmsUrl: 'wss://csms.example.com/ocpp1.6',
+  tls: { ca: readFileSync('ca.pem'), cert: readFileSync('ev-001.pem'), key: readFileSync('ev-001.key') },
+  security: { cpoName: 'My Operator', manufacturerCa: readFileSync('manufacturer.pem') },   // or just true
+});
+```
+
+It is off by default, because the charger then sends events at every start and refuses `UpdateFirmware`: only signed firmware is allowed. It is not available in the native engine of the load test.
+
+**Certificates.** The CSMS can manage them with `InstallCertificate`, `GetInstalledCertificateIds`, `DeleteCertificate` and `ExtendedTriggerMessage` (`SignChargePointCertificate`), or you start a renewal yourself:
+
+```typescript
+await charger.requestCertificate();                    // sends SignCertificate with a new key
+await charger.waitForCall('CertificateSigned');        // checked, and used from a new connection on
+charger.getCertificates();                             // { chargePoint, centralSystem, manufacturer } as PEM
+
+charger.setClock(new Date('2040-01-01'));              // now certificates have expired
+```
+
+- The charger answers `Rejected` and reports `InvalidChargePointCertificate` when a certificate has expired, belongs to another key or charger, or is not signed by an installed root. `techInfo` tells which. The common name must be the `chargePointSerialNumber`.
+- If the CSMS does not accept the new certificate, the charger goes back to the old one and reports `DiscardedRenewedClientCertificate`.
+- Without an answer it asks again after `CertSigningWaitMinimum` seconds, `CertSigningRepeatTimes` times, doubling the pause.
+- A wrong or expired certificate of the CSMS stops the connection. The charger reports `InvalidCentralSystemCertificate` once it is connected again.
+
+**Security profile.** The CSMS can raise `SecurityProfile` when the password or certificates for it are present. The charger then reconnects, with `wss` from profile 2 on, and returns to the old profile if that fails. Use `security.csmsUrls`, such as `{ 2: 'wss://csms.example.com:8443/ocpp1.6' }`, if your CSMS has another address or port per profile.
+
+**Events.** They are sent in order, and wait while the charger is offline:
+
+```typescript
+charger.securityEvent('TamperDetectionActivated', 'front door');
+charger.getSecurityLog();                              // also the events that OCPP does not send, such as InvalidMessages
+```
+
+**Signed firmware and logs.** `SignedUpdateFirmware` and `GetLog` go through all their statuses, with the times, retries and cancelling of the request. The signing certificate is always checked. The signature itself is only checked with `transferFiles: true`, because otherwise nothing is really downloaded. Let a step fail with `charger.simulate.failNext('firmwareSignature')`.
+
+To let the charger give an answer it would not give by itself, such as `RevokedCertificate`, use [`onCall()`](#misbehaving-chargers).
 
 ### Starting without a car
 
@@ -457,7 +531,8 @@ These keys affect the behaviour when changed with `ChangeConfiguration`. Impossi
 | `ClockAlignedDataInterval`, `MeterValuesAlignedData` | `0` (off), energy | Values at fixed clock times, e.g. `900` for every quarter of an hour; also without a transaction, and during `fastForward()` |
 | `ConnectionTimeOut` | `60` | How long a start waits for a car, with `requirePlugIn` |
 | `AuthorizeRemoteTxRequests` | `true` | Send `Authorize` on a remote start |
-| `LocalPreAuthorize` | `false` | Start without `Authorize` for an idTag that was accepted before |
+| `LocalPreAuthorize` | `false` | Start without `Authorize` for an idTag that was accepted before, or is on the local list |
+| `LocalAuthListEnabled` | `true` | See [Local authorization list](#local-authorization-list) |
 | `LocalAuthorizeOffline`, `AllowOfflineTxForUnknownId` | `true`, `false` | See [Working offline](#working-offline) |
 | `TransactionMessageAttempts`, `TransactionMessageRetryInterval` | `3`, `30` | See [Working offline](#working-offline) |
 | `StopTransactionOnEVSideDisconnect`, `StopTransactionOnInvalidId` | `true` | Stop or suspend the transaction |
@@ -504,7 +579,7 @@ charger.getChargingProfiles();          // [{ connectorId, profile }]
 - Daily and weekly schedules repeat in UTC, without daylight saving time. `minChargingRate` is accepted but has no effect.
 - At most 20 profiles of 48 periods, up to stack level 10. The CSMS can read this with `GetConfiguration`.
 
-The brands `peblar` and `etrel` answer `NotSupported`; adjust `brand-profiles.json` to change that. The standalone server has `POST /ocpp/cs/set-charging-profile`, `/clear-charging-profile` and `/get-composite-schedule`.
+The brands `peblar` and `etrel` answer `NotSupported`; adjust `brand-profiles.json` to change that. The standalone server has `POST /ocpp/cs/set-charging-profile`, `/clear-charging-profile`, `/get-composite-schedule`, `/send-local-list` and `/get-local-list-version`.
 
 ### Working offline
 
@@ -520,10 +595,28 @@ charger.getQueuedMessages();                                 // what the CSMS st
 await outage;
 ```
 
-- An offline start needs an idTag that was accepted before (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
-- A transaction started offline has a negative id until the CSMS assigns the real one.
+- An offline start needs an idTag that was accepted before or is on the [local list](#local-authorization-list) (`LocalAuthorizeOffline`), or `AllowOfflineTxForUnknownId` set to `true`. If the CSMS rejects the idTag afterwards, the transaction stops with reason `DeAuthorized`.
+- A transaction started offline, or whose start the CSMS could not process, has a negative id until the CSMS assigns the real one.
 - If the CSMS answers `StopTransaction` with an error or not at all, it is sent again according to `TransactionMessageAttempts` and `TransactionMessageRetryInterval`. New transaction messages wait until then.
 - The queue lives in memory, so it is lost when the process ends.
+
+### Local authorization list
+
+Your CSMS can send cards in advance with `SendLocalList`, so that they also work while the charger is offline:
+
+```typescript
+await charger.waitForCall('SendLocalList');
+charger.getLocalList();                       // { version: 5, entries: [{ idTag: 'TAG-1', idTagInfo: { status: 'Accepted' } }] }
+
+const outage = charger.simulate.networkLoss();
+await charger.localStart(1, 'TAG-1');         // starts, without ever having been used here
+await charger.localStart(1, 'BLOCKED-TAG');   // { ok: false, reason: 'not_connected' }
+```
+
+- A `Differential` update needs a higher version than the current one, or else the answer is `VersionMismatch`. An entry without `idTagInfo` removes the card.
+- A card on the list that is blocked or expired never starts offline, even when `AllowOfflineTxForUnknownId` is `true`.
+- When the CSMS answers something else about a card than its own list says, the charger reports `LocalListConflict` for connector 0. So a list that is out of date shows up in your test.
+- The list holds up to 10,000 cards, 1,000 per message. The brands `peblar` and `etrel` do not support it.
 
 ### Cars with a battery
 
@@ -585,11 +678,13 @@ await charger.stopConnector();    // exactly 14.720 kWh, stopped at midnight
 | `startWh` | random 1000-1500 | Meter reading at the start |
 | `variation` | `0.1` | Random spread on consumption; `0` is exact |
 | `auto` | `true` | `false` stops the periodic growth and `MeterValues` |
-| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature` |
+| `measurands` | energy only | `Energy.Active.Import.Register`, `Power.Active.Import`, `Power.Offered`, `Current.Import`, `Current.Offered`, `Voltage`, `SoC`, `Temperature`, and the other measurands of OCPP 1.6: `Export`, `Reactive` and `Interval` variants, `Power.Factor`, `Frequency`, `RPM` |
 
-On a three-phase charger `Current.Import` and `Voltage` are sent per phase.
+On a three-phase charger `Current.Import`, `Current.Export` and `Voltage` are sent per phase. Reactive power follows from `power.factor` (default 1, so none) and `Frequency` is `power.frequency` (default 50).
 
-`fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
+The CSMS can also ask for samples inside `StopTransaction` (`transactionData`), by setting `StopTxnSampledData` or `StopTxnAlignedData` to a list of measurands.
+
+`fastForward()` applies to all running transactions, unless you pass a `connectorId`. The standalone server has `POST /control/fast-forward` with `minutes`. `setMeterValue(wh)` sets the reading directly. The charger follows the time of the CSMS until you use `setClock()` or `fastForward()`. Without `setClock()`, `fastForward()` produces timestamps in the future, which a CSMS may refuse.
 
 ---
 
@@ -622,7 +717,8 @@ process.exitCode = report.passed ? 0 : 1;
 | `rampUp` | `50` | New chargers per second |
 | `duration` | | How long to go on after the ramp-up: `90s`, `10m`, `1h` |
 | `session` | | What every connector does over and over: `minutes` (5), `meterInterval` in seconds (10), `pause` in seconds (5) and `idTags` |
-| `thresholds` | | `p50`, `p95` and `p99` in milliseconds, `errors` (0.01 is 1%) and `violations` of OCPP |
+| `thresholds` | | `p50`, `p95` and `p99` in milliseconds, `errors` (0.01 is 1%), `violations` of OCPP and `recovery` after [outages](#outages-during-the-test) |
+| `events` | | [Outages during the test](#outages-during-the-test) |
 | `defaults` | | Properties for all chargers, such as `connectors` or `auth` |
 
 Sessions run in real time, unlike `fastForward()`; the ones that are still running at the end are stopped, which is not measured. For other behaviour, give a `scenario` in code, which every charger repeats:
@@ -641,6 +737,34 @@ await loadTest({
 
 The report has the response times per action, errors, violations of OCPP and sessions. All chargers run in one process: if this computer cannot keep up, `simulatorDelayMs` is high and the report warns that the response times are not reliable. Chargers remember only their last 100 messages here; change that with `keepMessages` in `defaults`.
 
+### Outages during the test
+
+A CSMS is often fine until thousands of chargers come back at once. `events` takes chargers away and measures how long the CSMS needs to accept them again:
+
+```json
+{
+  "chargers": 5000,
+  "duration": "10m",
+  "events": [
+    { "at": "3m", "type": "networkLoss", "share": 0.2, "for": "30s" },
+    { "at": "6m", "type": "powerLoss", "for": "10s", "spread": "1m" }
+  ],
+  "thresholds": { "recovery": 10000 }
+}
+```
+
+| Setting | Default | |
+|---|---|---|
+| `at` | | When, counted from the moment all chargers have started |
+| `type` | | `networkLoss`: charging goes on. `powerLoss`: transactions are cut off and reported afterwards. `reboot`: transactions are stopped first |
+| `share` | `1` | Part of the chargers, picked at random: `0.2` is 20% |
+| `for` | `5s` | How long they are away |
+| `spread` | | Lets them come back spread over this time. Without it they all come back at once |
+
+The report has a line per event with the time from connecting until the charger is back in use: after a `networkLoss` that is the connection, otherwise the accepted `BootNotification`. Requests and sessions that the event itself cut off do not count as errors, but a charger that does not come back does. `thresholds.recovery` is the time in milliseconds in which every charger has to be back.
+
+The CSMS notices the outage at once, because the connection is closed. It does not see a connection that stays open without an answer, as can happen with a real power loss.
+
 ### Many chargers, or a small computer
 
 The package also contains the load test as a program in Rust. It runs the same JSON file with far less memory: 100,000 chargers took 290 MB on a laptop, and 1,000 chargers 3 MB. You do not need Rust for it.
@@ -656,7 +780,7 @@ const report = await loadTest('./load-test.json', { engine: 'native' });
 | | `node` | `native` |
 |---|---|---|
 | Default for | `loadTest()` | the command line |
-| Your own `scenario`, `tls` and `meter` | yes | no |
+| Your own `scenario`, `tls`, `security` and `meter` | yes | no |
 | Checks the CSMS against OCPP 1.6 | yes | no |
 | Requests from the CSMS, such as `RemoteStartTransaction` | carried out | refused |
 | `localAddresses`, needed above about 10,000 chargers | no | yes |

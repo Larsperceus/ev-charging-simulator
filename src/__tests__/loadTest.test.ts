@@ -10,11 +10,11 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-type Behaviour = { delayMs?: Record<string, number>; replies?: Record<string, object | 'error'>; refuse?: string };
+type Behaviour = { delayMs?: Record<string, number>; replies?: Record<string, object | 'error'>; refuse?: string | (() => boolean) };
 
 /** A CSMS that follows OCPP 1.6, unless told otherwise. */
 async function csms({ delayMs = {}, replies = {}, refuse }: Behaviour = {}) {
-  const wss = new WebSocketServer({ port: 0, verifyClient: ({ req }: any) => !refuse || !req.url.includes(refuse) });
+  const wss = new WebSocketServer({ port: 0, verifyClient: ({ req }: any) => !(typeof refuse === 'function' ? refuse() : refuse && req.url.includes(refuse)) });
   await new Promise(resolve => wss.on('listening', resolve));
   const calls: Array<{ id: string; action: string; payload: any; at: number }> = [];
   let transactionId = 1;
@@ -84,6 +84,39 @@ describe('loadTest', () => {
     expect(formatLoadReport(report)).toContain('Load test FAILED\n  p95 is ');
   });
 
+  it.each([
+    ['networkLoss', []], ['powerLoss', ['PowerLoss']], ['reboot', ['Reboot']],
+  ] as const)('takes chargers away with a %s and measures their return', async (type, reasons) => {
+    const { url, of } = await csms({ delayMs: { BootNotification: 60 } });
+    const report = await loadTest({
+      ...quick, chargers: 10, csmsUrl: url, duration: '2s', session: { minutes: 1, meterInterval: 0.1 },
+      events: [{ at: '500ms', type, share: 0.4, for: '300ms' }], thresholds: { errors: 0, recovery: 1_000 },
+    });
+    expect(report).toMatchObject({ passed: true, exceeded: [], errors: [], sessions: { failed: 0 } });
+    expect(report.events).toMatchObject([{ type, at: '500ms', recovery: { count: 4, failed: 0 } }]);
+    if (type !== 'networkLoss') expect(report.events[0].recovery.p50).toBeGreaterThan(50);
+    expect(report.events[0].recovery.max).toBeLessThan(290); // without the time they were away
+    expect(of('BootNotification')).toHaveLength(type === 'networkLoss' ? 10 : 14);
+    // Cut off sessions start again; without that, charging goes on
+    expect(of('StartTransaction')).toHaveLength(type === 'networkLoss' ? 10 : 14);
+    expect(of('StopTransaction')).toHaveLength(of('StartTransaction').length);
+    expect(new Set(of('StopTransaction').map(c => c.payload.reason))).toEqual(new Set(['Local', ...reasons]));
+    expect(formatLoadReport(report)).toMatch(new RegExp(`back after ${type} at 500ms +4 +0 `));
+  });
+
+  it('fails when chargers do not come back, or not fast enough', async () => {
+    let connections = 0;
+    const { url } = await csms({ delayMs: { BootNotification: 100 }, refuse: () => (connections += 1) === 5 });
+    const report = await loadTest({
+      ...quick, chargers: 2, csmsUrl: url, duration: '2s', thresholds: { recovery: 20 },
+      events: [{ at: '1s', type: 'powerLoss', for: '100ms' }, { at: '300ms', type: 'reboot', for: '50ms', share: 0.5 }],
+    });
+    expect(report.events.map(e => [e.at, e.recovery.failed])).toEqual([['300ms', 0], ['1s', 1]]);
+    expect(report.exceeded[0]).toMatch(/^recovery from the reboot at 300ms took .* ms, the limit is 20 ms$/);
+    expect(report.exceeded[1]).toBe('1 of 2 chargers did not come back after the powerLoss at 1s');
+    expect(report.errors.some(e => e.problem.startsWith('connect again: '))).toBe(true);
+  });
+
   it('never passes without a CSMS', async () => {
     const report = await loadTest({ ...quick, chargers: 1, duration: '100ms', csmsUrl: 'ws://localhost:1' });
     expect(report.passed).toBe(false);
@@ -128,6 +161,14 @@ describe('loadTest', () => {
     await expect(run({ thresholds: { p95: '500' } })).rejects.toThrow('thresholds.p95 must be a number');
     await expect(run({ duration: '10' })).rejects.toThrow('Invalid duration "10"');
     await expect(run({ rampUp: 0 })).rejects.toThrow('rampUp must be a number greater than 0');
+    await expect(run({ thresholds: { recovery: 1 } })).rejects.toThrow('thresholds.recovery needs events');
+    for (const [events, problem] of [
+      [[{ at: '1ms', type: 'fire' }], 'events[0].type must be one of networkLoss, powerLoss, reboot'],
+      [[{ at: '1ms', type: 'reboot', share: 20 }], 'events[0].share must be at most 1'],
+      [[{ at: '1ms', type: 'reboot', until: '1s' }], 'Unknown setting "until" in the load test event'],
+      [[{ at: '1ms', type: 'reboot' }], 'The reboot at 1ms must be over before the end'],
+      [[{ at: '2ms', type: 'reboot', for: '1ms' }, { at: '1ms', type: 'powerLoss', for: '5ms' }], 'The powerLoss at 1ms is not over when the next event starts'],
+    ] as const) await expect(run({ events })).rejects.toThrow(problem);
     await expect(run({ session: {}, scenario: async () => {} })).rejects.toThrow('either session or scenario');
   });
 });

@@ -55,6 +55,14 @@ export class Ev {
     return this.storedWh >= this.targetWh;
   }
 
+  public get isEmpty(): boolean {
+    return this.storedWh <= 0;
+  }
+
+  public get remainingWh(): number {
+    return this.storedWh;
+  }
+
   public get missingWh(): number {
     return Math.max(0, this.targetWh - this.storedWh);
   }
@@ -64,6 +72,10 @@ export class Ev {
     if (this.isFull) return 0;
     const beyond = Math.max(0, this.soc - TAPER_FROM_SOC) / (100 - TAPER_FROM_SOC);
     return this.maxWatts * (1 - beyond * (1 - TAPER_AT_FULL));
+  }
+
+  public remove(wh: number): void {
+    this.storedWh = this.storedWh - wh < 1e-6 ? 0 : this.storedWh - wh;
   }
 
   public add(wh: number): void {

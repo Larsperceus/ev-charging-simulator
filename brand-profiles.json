@@ -20,7 +20,9 @@
         "DataTransfer",
         "SetChargingProfile",
         "ClearChargingProfile",
-        "GetCompositeSchedule"
+        "GetCompositeSchedule",
+        "SendLocalList",
+        "GetLocalListVersion"
       ],
       "config": {
         "mode": "lenient",
@@ -35,7 +37,8 @@
         "Diagnostics",
         "RemoteTrigger",
         "Reservation",
-        "SmartCharging"
+        "SmartCharging",
+        "LocalAuthListManagement"
       ],
       "discovery": {
         "mdns": {
@@ -64,7 +67,9 @@
         "DataTransfer",
         "SetChargingProfile",
         "ClearChargingProfile",
-        "GetCompositeSchedule"
+        "GetCompositeSchedule",
+        "SendLocalList",
+        "GetLocalListVersion"
       ],
       "config": {
         "mode": "strict",
@@ -74,11 +79,31 @@
           "MeterValuesSampledData",
           "SupportedProfiles",
           "SupportedFeatureProfiles",
+          "SupportedFileTransferProtocols",
           "NumberOfConnectors",
           "ChargeProfileMaxStackLevel",
           "ChargingScheduleAllowedChargingRateUnit",
           "ChargingScheduleMaxPeriods",
-          "MaxChargingProfilesInstalled"
+          "MaxChargingProfilesInstalled",
+          "LocalAuthListEnabled",
+          "LocalAuthListMaxLength",
+          "SendLocalListMaxLength",
+          "AuthorizeRemoteTxRequests",
+          "ClockAlignedDataInterval",
+          "ConnectionTimeOut",
+          "ConnectorPhaseRotation",
+          "GetConfigurationMaxKeys",
+          "LocalAuthorizeOffline",
+          "LocalPreAuthorize",
+          "MeterValuesAlignedData",
+          "ResetRetries",
+          "StopTransactionOnEVSideDisconnect",
+          "StopTransactionOnInvalidId",
+          "StopTxnAlignedData",
+          "StopTxnSampledData",
+          "TransactionMessageAttempts",
+          "TransactionMessageRetryInterval",
+          "UnlockConnectorOnEVSideDisconnect"
         ]
       },
       "firmware": {
@@ -90,7 +115,8 @@
         "Reservation",
         "Diagnostics",
         "RemoteTrigger",
-        "SmartCharging"
+        "SmartCharging",
+        "LocalAuthListManagement"
       ],
       "discovery": {
         "mdns": {
@@ -112,7 +138,11 @@
         "GetDiagnostics",
         "TriggerMessage",
         "ReserveNow",
-        "CancelReservation"
+        "CancelReservation",
+        "ChangeConfiguration",
+        "ClearCache",
+        "DataTransfer",
+        "UnlockConnector"
       ],
       "config": {
         "mode": "strict",
@@ -120,7 +150,26 @@
           "HeartbeatInterval",
           "SupportedProfiles",
           "SupportedFeatureProfiles",
-          "NumberOfConnectors"
+          "SupportedFileTransferProtocols",
+          "NumberOfConnectors",
+          "AuthorizeRemoteTxRequests",
+          "ClockAlignedDataInterval",
+          "ConnectionTimeOut",
+          "ConnectorPhaseRotation",
+          "GetConfigurationMaxKeys",
+          "LocalAuthorizeOffline",
+          "LocalPreAuthorize",
+          "MeterValuesAlignedData",
+          "MeterValuesSampledData",
+          "MeterValueSampleInterval",
+          "ResetRetries",
+          "StopTransactionOnEVSideDisconnect",
+          "StopTransactionOnInvalidId",
+          "StopTxnAlignedData",
+          "StopTxnSampledData",
+          "TransactionMessageAttempts",
+          "TransactionMessageRetryInterval",
+          "UnlockConnectorOnEVSideDisconnect"
         ]
       },
       "firmware": {

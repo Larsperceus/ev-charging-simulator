@@ -115,10 +115,10 @@ export function startMdns(params: {
 
   const isQuestionRelevant = (question: { name?: string; type?: string }) => {
     const qName = (question.name ?? '').toLowerCase();
-    if (qName === serviceType) return true;
+    if (qName === serviceType.toLowerCase()) return true;
     for (const instance of instances) {
-      if (qName === instance.instanceName) return true;
-      if (qName === instance.hostName) return true;
+      if (qName === instance.instanceName.toLowerCase()) return true;
+      if (qName === instance.hostName.toLowerCase()) return true;
     }
     return false;
   };

@@ -28,7 +28,9 @@ fn threads_needed(config: &Config) -> usize {
     let session = &config.session;
     let requests = connectors * (1.0 / session.meter_interval + 8.0 / (session.minutes * 60.0 + session.pause));
     let secure = config.chargers.iter().any(|c| c.url.as_ref().unwrap_or(&config.url).starts_with("wss:"));
-    let connecting = if secure { config.ramp_up / SECURE_CONNECTIONS_PER_THREAD } else { 0.0 };
+    // Chargers that come back all at once do not have to be served at once
+    let returning = config.events.iter().map(|e| e.count as f64 / (e.spread.as_secs_f64() + 10.0)).fold(0.0, f64::max);
+    let connecting = if secure { config.ramp_up.max(returning) / SECURE_CONNECTIONS_PER_THREAD } else { 0.0 };
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     ((requests / REQUESTS_PER_THREAD).max(connecting).ceil() as usize).clamp(1, available)
 }
@@ -61,10 +63,12 @@ async fn run(config: Config) -> Result<Report, String> {
     }
     let begin = Instant::now();
     let after = |chargers: usize| begin + Duration::from_secs_f64(chargers as f64 / config.ramp_up);
-    let end = after(total - 1) + config.duration;
+    let started = after(total - 1);
+    let end = started + config.duration;
     let shared = Arc::new(Shared {
         session: config.session, url: config.url, targets, local_addresses: config.local_addresses,
-        tls: connection::tls()?, metrics: Metrics::default(), next_tag: AtomicUsize::new(0), end, finish: end + FINISH,
+        tls: connection::tls()?, metrics: Metrics::default(), next_tag: AtomicUsize::new(0),
+        events: config.events, started, end, finish: end + FINISH,
     });
     tokio::spawn(watch(shared.clone()));
     let progress = tokio::spawn(progress(shared.clone(), begin, total));
@@ -78,7 +82,7 @@ async fn run(config: Config) -> Result<Report, String> {
     // Leave no open transactions behind in the CSMS
     let _ = timeout_at(shared.finish + Duration::from_secs(1), async { while running.join_next().await.is_some() {} }).await;
     progress.abort();
-    Ok(shared.metrics.report(total, (end - begin).as_secs_f64(), &config.thresholds))
+    Ok(shared.metrics.report(total, (end - begin).as_secs_f64(), &shared.events, &config.thresholds))
 }
 
 /// Every connection is an open file, and the default limit is often only 1024.
@@ -217,10 +221,42 @@ mod tests {
         })).await;
         let errors = report["errors"].to_string();
         assert!(errors.contains("connection dropped"), "{errors}");
-        assert!(csms.of("BootNotification").len() > 1);
+        assert_eq!(csms.of("BootNotification").len(), 1); // OCPP-J: not again after losing only the connection
         let mut open: Vec<i64> = (1..=csms.of("StartTransaction").len() as i64).collect();
         for (_, p) in csms.of("StopTransaction") { open.retain(|id| Some(*id) != p["transactionId"].as_i64()); }
         assert!(open.is_empty(), "{open:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_take_chargers_away_and_measure_their_return() {
+        for (kind, reasons) in [("networkLoss", vec!["Local"]), ("powerLoss", vec!["Local", "PowerLoss"]), ("reboot", vec!["Local", "Reboot"])] {
+            let (report, csms) = load(Options { delay_ms: 20, ..Default::default() }, json!({
+                "chargers": 10, "duration": "2500ms", "session": { "minutes": 1, "meterInterval": 0.1 },
+                "events": [{ "at": "600ms", "type": kind, "share": 0.4, "for": "300ms" }], "thresholds": { "errors": 0, "recovery": 280 }
+            })).await;
+            assert_eq!((&report["passed"], &report["errors"], &report["sessions"]["failed"]), (&json!(true), &json!([]), &json!(0)), "{report:#}");
+            let event = &report["events"][0];
+            assert_eq!((&event["type"], &event["at"], &event["recovery"]["count"], &event["recovery"]["failed"]), (&json!(kind), &json!("600ms"), &json!(4), &json!(0)));
+            if kind != "networkLoss" { assert!(event["recovery"]["p50"].as_f64() > Some(18.0), "{event}"); }
+            assert_eq!(csms.of("BootNotification").len(), if kind == "networkLoss" { 10 } else { 14 });
+            let (starts, stops) = (csms.of("StartTransaction"), csms.of("StopTransaction"));
+            assert_eq!((starts.len(), stops.len()), if kind == "networkLoss" { (10, 10) } else { (14, 14) }, "{kind}");
+            let mut found: Vec<&str> = stops.iter().map(|(_, p)| p["reason"].as_str().unwrap()).collect();
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found, reasons);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_chargers_that_come_back_too_late() {
+        let (report, _) = load(Options { delay_ms: 60, ..Default::default() }, json!({
+            "chargers": 3, "duration": "4s", "thresholds": { "recovery": 30 },
+            "events": [{ "at": "200ms", "type": "reboot", "for": "10ms" }, { "at": "3900ms", "type": "powerLoss", "for": "90ms" }]
+        })).await;
+        let exceeded = report["exceeded"].to_string();
+        assert!(exceeded.contains("recovery from the reboot at 200ms took"), "{exceeded}");
+        assert!(exceeded.contains("3 of 3 chargers did not come back after the powerLoss at 3900ms"), "{exceeded}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

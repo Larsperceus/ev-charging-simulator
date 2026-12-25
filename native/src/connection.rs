@@ -34,6 +34,15 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> { on_stream!(self, s => s.poll_shutdown(cx)) }
 }
 
+/// Cuts the connection without a goodbye. Its port can be used again at once, which many chargers coming back need.
+pub fn cut(socket: Socket) {
+    let _ = match socket.stream() {
+        Stream::Plain(stream) => stream.set_zero_linger(),
+        #[cfg(feature = "tls")]
+        Stream::Secure(stream) => stream.get_ref().0.set_zero_linger(),
+    };
+}
+
 /// A CSMS, looked up once instead of once per charger.
 pub struct Target {
     secure: bool,

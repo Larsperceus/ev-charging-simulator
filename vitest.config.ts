@@ -11,7 +11,8 @@ export default defineConfig({
       include: ['src/**/*.ts'],
       exclude: ['src/__tests__/**', 'dist/**', 'node_modules/**'],
       thresholds: {
-        lines: 70,
+        lines: 90,
+        branches: 80,
       },
     },
   }

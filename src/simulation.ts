@@ -1,3 +1,4 @@
+import type { FailureStep } from './security.js';
 import type { ChargePointErrorCode, ConnectorState, OcppClient, Phase, StopTransactionReason } from './ocppClient.js';
 
 export const NORMAL_TEMPERATURE = 25;
@@ -36,15 +37,26 @@ export class ChargerSimulator {
 
   /**
    * Mains power fails: the connection dies without a goodbye. After `forMs` the charger boots again
-   * and reports the cut-off transactions with reason PowerLoss. Resolves when it is back online.
+   * and reports the cut-off transactions with reason PowerLoss. With `backupPower` it still stops them
+   * before it goes down. Resolves when it is back online.
    */
-  public powerLoss({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
-    return this.client.losePower(forMs);
+  public powerLoss({ forMs = 5_000, backupPower = false }: { forMs?: number; backupPower?: boolean } = {}): Promise<void> {
+    return this.client.losePower(forMs, backupPower);
   }
 
   /** Only the network fails: charging continues. Resolves when the charger is back online. */
   public networkLoss({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
     return this.client.dropConnection(forMs);
+  }
+
+  /** The charger restarts by itself: it stops its transactions with reason Reboot and boots again. Resolves when it is back online. */
+  public reboot({ forMs = 5_000 }: { forMs?: number } = {}): Promise<void> {
+    return this.client.reboot(forMs);
+  }
+
+  /** Lets the next firmware download, signature check, installation, log upload, reset or unlock fail, once or more often. */
+  public failNext(step: FailureStep, times = 1): void {
+    this.client.failNext(step, times);
   }
 
   /** Any OCPP error code. Ends a running transaction and leaves the connector Faulted. */
@@ -112,6 +124,12 @@ export class ChargerSimulator {
   public async evResumes(connectorId = 1): Promise<void> {
     this.requireTransaction(connectorId);
     await this.client.setConnectorStatus(connectorId, 'Charging' as ConnectorState);
+  }
+
+  /** The car feeds this much power back to the grid (V2G), within the limits of the charger. 0 lets it charge again. */
+  public async evExports(kw: number, connectorId = 1): Promise<void> {
+    this.requireTransaction(connectorId);
+    await this.client.setExport(kw * 1000, connectorId);
   }
 
   /** Returns false when cut short by shutdown(). */

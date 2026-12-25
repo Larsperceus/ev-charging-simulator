@@ -169,10 +169,3 @@ export function isConfigKeyAllowed(profile: BrandProfile | null, key: string): b
   if (!profile.config.allowedKeys || profile.config.allowedKeys.length === 0) return true;
   return profile.config.allowedKeys.includes(key);
 }
-
-export function filterConfigurationKeys(profile: BrandProfile | null, keys: string[]): string[] {
-  if (!profile) return keys;
-  if (profile.config.mode !== 'strict') return keys;
-  if (!profile.config.allowedKeys || profile.config.allowedKeys.length === 0) return keys;
-  return keys.filter(key => profile.config.allowedKeys.includes(key));
-}

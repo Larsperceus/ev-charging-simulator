@@ -89,8 +89,8 @@ export type SecurityHost = {
   warn(message: string): void;
 };
 
-/** `then` runs once the answer has been sent. */
-type Answer = { status: string; then?: () => unknown };
+/** `afterwards` runs once the answer has been sent. */
+type Answer = { status: string; afterwards?: () => unknown };
 
 type Identity = { chain: string; key: KeyObject };
 /** An update or upload that a newer one can cut short. */
@@ -326,15 +326,15 @@ export class Security {
     switch (payload.requestedMessage) {
       case 'LogStatusNotification': {
         const { requestId, status } = this.upload ?? { status: 'Idle' } as { requestId?: number; status: string };
-        return { status: 'Accepted', then: () => this.send('LogStatusNotification', { status, ...(requestId === undefined ? {} : { requestId }) }) };
+        return { status: 'Accepted', afterwards: () => this.send('LogStatusNotification', { status, ...(requestId === undefined ? {} : { requestId }) }) };
       }
       case 'FirmwareStatusNotification': {
         const last = this.lastUpdate?.status === 'Installed' ? null : this.lastUpdate;
-        return { status: 'Accepted', then: () => this.send('SignedFirmwareStatusNotification', { ...(last ?? { status: 'Idle' }) }) };
+        return { status: 'Accepted', afterwards: () => this.send('SignedFirmwareStatusNotification', { ...(last ?? { status: 'Idle' }) }) };
       }
       case 'SignChargePointCertificate':
         if (!this.host.config('CpoName')) return { status: 'Rejected' };
-        return { status: 'Accepted', then: () => this.requestCertificate().catch(error => this.host.warn(reasonOf(error))) };
+        return { status: 'Accepted', afterwards: () => this.requestCertificate().catch(error => this.host.warn(reasonOf(error))) };
       case 'DiagnosticsStatusNotification': // only in the normal TriggerMessage
         return { status: 'NotImplemented' };
       default:
@@ -378,7 +378,7 @@ export class Security {
   private certificateSigned(chain: string): Answer {
     const refuse = (problem: string): Answer => {
       this.stopAsking?.();
-      return { status: 'Rejected', then: () => this.record('InvalidChargePointCertificate', problem) };
+      return { status: 'Rejected', afterwards: () => this.record('InvalidChargePointCertificate', problem) };
     };
     if (chain.length > MAX_CHAIN_SIZE) return refuse('the chain is too long');
     let certificates: X509Certificate[];
@@ -494,7 +494,7 @@ export class Security {
     } catch (error) {
       problem = reasonOf(error);
     }
-    if (problem) return { status: 'InvalidCertificate', then: () => this.record('InvalidFirmwareSigningCertificate', problem) };
+    if (problem) return { status: 'InvalidCertificate', afterwards: () => this.record('InvalidFirmwareSigningCertificate', problem) };
 
     const running = this.update;
     if (running?.locked) return { status: 'Rejected' };
@@ -503,7 +503,7 @@ export class Security {
     this.update = job;
     return {
       status: running ? 'AcceptedCanceled' : 'Accepted',
-      then: async () => {
+      afterwards: async () => {
         await this.runUpdate(job, request);
         if (this.update !== job) return;
         this.update = null;
@@ -579,7 +579,7 @@ export class Security {
     return {
       status: running ? 'AcceptedCanceled' : 'Accepted',
       filename,
-      then: async () => {
+      afterwards: async () => {
         const status = await this.runUpload(job, request, filename);
         if (this.upload === job) this.upload = null;
         if (status) this.send('LogStatusNotification', { status, requestId: job.requestId });

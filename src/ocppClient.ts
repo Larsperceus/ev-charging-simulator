@@ -495,7 +495,7 @@ export class OcppClient {
       takeFailure: step => this.takeFailure(step),
       trigger: payload => {
         const { status, send } = this.planTrigger(payload);
-        return { status, then: () => send?.().catch(() => undefined) };
+        return { status, afterwards: () => send?.().catch(() => undefined) };
       },
       holdConnectors: () => this.holdConnectors(),
       releaseConnectors: () => this.releaseConnectors(),
@@ -1938,7 +1938,7 @@ export class OcppClient {
     setTimeout(() => {
       this.isReconnecting = false;
       if (!this.shouldReconnect || this.isShuttingDown) return;
-      this.connect();
+      void this.connect();
     }, delay);
   }
 
@@ -1992,7 +1992,7 @@ export class OcppClient {
     if (!this.shouldReconnect) return; // disconnected or shut down in the meantime
 
     // Reconnect (your connect() already sends BootNotification & sets Available)
-    this.reconnectWs();
+    void this.reconnectWs();
   }
   private connectorStates(): Map<number, ConnectorState> {
     return new Map([...this.connectors.values()].map(c => [c.id, c.state]));
@@ -2262,9 +2262,9 @@ export class OcppClient {
         this.sendCallError(uniqueId, refusal.code, refusal.message);
         return;
       }
-      const { then, ...answer } = this.security.handle(action, payload);
+      const { afterwards, ...answer } = this.security.handle(action, payload);
       this.sendCallResult(uniqueId, answer, `${action}.CALLRESULT`);
-      void then?.();
+      void afterwards?.();
       return;
     }
 
@@ -3431,7 +3431,7 @@ export class OcppClient {
       if (inoperative === (c.state === ConnectorState.Unavailable)) continue; // nothing changes
       c.state = inoperative ? ConnectorState.Unavailable : this.restingState(c);
       this.stationState = this.deriveStationState();
-      this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
+      void this.safeCall('StatusNotification', this.statusPayload(c.id, c.state));
     }
     if (payload.connectorId === 0) {
       this.stationState = this.deriveStationState();
@@ -3656,7 +3656,7 @@ export class OcppClient {
     if (connector.state !== ConnectorState.Reserved) {
       connector.state = ConnectorState.Reserved;
       this.stationState = this.deriveStationState();
-      this.safeCall('StatusNotification', this.statusPayload(connector.id, ConnectorState.Reserved));
+      void this.safeCall('StatusNotification', this.statusPayload(connector.id, ConnectorState.Reserved));
     }
     return { status: 'Accepted' as const };
   }

@@ -1446,13 +1446,13 @@ export class OcppClient {
     return interval > 0 ? (Math.floor(after / interval) + 1) * interval : Infinity;
   }
 
-  private scheduleAlignedValues(): void {
+  private scheduleAlignedValues(after = this.now().getTime()): void {
     this.stopAlignedValues();
-    const at = this.nextAlignedTime();
+    const at = this.nextAlignedTime(after);
     if (!this.meterAuto || at === Infinity) return;
     this.alignedTimer = setTimeout(() => {
       void this.sendAlignedValues(at);
-      this.scheduleAlignedValues();
+      this.scheduleAlignedValues(Math.max(at, this.now().getTime())); // a timer can fire just too early
     }, Math.max(1, at - this.now().getTime()));
   }
 

@@ -415,6 +415,20 @@ describe('meter values', () => {
     for (const { timestamp } of samples(t)) expect(new Date(timestamp).getUTCSeconds() % 2).toBe(0);
   }, 15_000);
 
+  it('TC_071: once per time, also when a timer fires too early', async () => {
+    const t = await start({ meter: { startWh: 0 } });
+    await charging(t);
+    await configure(t, { MeterValueSampleInterval: '0', ClockAlignedDataInterval: '1', MeterValuesAlignedData: measurands });
+    const real = Date.now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() - 20); // the timer was set before this
+    try {
+      await vi.waitFor(() => expect(samples(t).length).toBeGreaterThanOrEqual(3), 9_000);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(new Set(gaps(samples(t)))).toEqual(new Set([1]));
+  }, 15_000);
+
   it('TC_036: none is lost without a connection', async () => {
     const t = await start({ meter: { startWh: 0 } });
     await configure(t, { MeterValueSampleInterval: '1' });
